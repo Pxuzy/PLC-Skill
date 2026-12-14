@@ -1,0 +1,418 @@
+"""Offline, scoped SMC2 query. Run with Python 3.9+; see references/zip-query-paths.md."""
+
+import argparse
+from collections import Counter, defaultdict
+from hashlib import sha256
+import json
+from pathlib import Path, PurePosixPath
+import re
+import sys
+from uuid import UUID
+
+from smc2_index import Project
+from smc2_payload import draw_segment, parse_payload
+
+
+POUS = {"Program", "Function", "FunctionBlock"}
+ROLES = {"PouBody", "Variables"}
+HOLDERS = {"SourceHolder", "PouBodySourceHolder"}
+PAYLOADS = {".xml", ".dat", ".model", ".element", ".communicationsetting"}
+
+
+def guid(value):
+    try:
+        return str(UUID(value))
+    except ValueError:
+        return ""
+
+
+def identity(entity):
+    return {k: entity[k] for k in ("id", "name", "DN", "type", "subtype", "path")}
+
+
+def fields(value, path=""):
+    """String leaves, with exact paths for call parameters and embedded ST."""
+    if isinstance(value, str):
+        yield path, value
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            yield from fields(item, f"{path}[{index}]")
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            if key not in {"location", "__type", "segment"}:
+                yield from fields(item, f"{path}.{key}" if path else key)
+
+
+def path_references(node):
+    """Include wrapped metadata such as Members, stopping at other entities."""
+    for key, value in node.items():
+        if key.rsplit("}", 1)[-1] in {"SourcePath", "FilePath", "URI"} and value:
+            yield value.replace("\\", "/")
+    for child in node:
+        if child.tag.rsplit("}", 1)[-1] != "Entity":
+            yield from path_references(child)
+
+
+def error_status(exc):
+    prefix = str(exc).split(" ", 1)[0]
+    return prefix if prefix in {"encrypted", "unsupported", "ambiguous"} else "error"
+
+
+def search_rows(fmt, rows, terms):
+    for row in rows:
+        if fmt == "slwd":
+            keys = [key for key, value in row.items() if key != "location" and
+                    any(t in value.casefold() for t in terms)]
+            if keys:
+                yield dict(row, matched_fields=keys)
+            continue
+        for key, value in fields(row):
+            for line_no, line in enumerate(value.splitlines(), 1):
+                normalized = line.casefold()
+                hits = [term for term in terms if term in normalized]
+                if hits:
+                    yield {"location": f"{row['location']}/{key}:L{line_no}",
+                           "field": key, "text": line, "terms": hits}
+
+
+def arguments():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("archive", type=Path)
+    p.add_argument("command", choices="members list find var text get ladder draw dat".split())
+    p.add_argument("terms", nargs="*")
+    p.add_argument("--oem", help="exact .oem member path for multi-project inputs")
+    p.add_argument("--scope", help="exact name, DN, full path, ID or unique ID prefix")
+    p.add_argument("--all", action="store_true", help="search all variable tables or all bodies")
+    p.add_argument("--type", help="filter target Entity type")
+    p.add_argument("--part", choices=("body", "variables", "both"))
+    p.add_argument("--ext", choices=("xml", "dat", "model", "element", "communicationsetting"))
+    p.add_argument("--field", help="filter configuration XML records by node, attribute or text")
+    p.add_argument("--segment", type=int, help="one-based Ladder segment number per body")
+    p.add_argument("--limit", type=int, default=40)
+    p.add_argument("--offset", type=int, default=0)
+    p.add_argument("--chars", type=int, default=3000, help="maximum characters per payload record")
+    a = p.parse_args()
+    if a.command in ("get", "ladder", "draw", "dat") and len(a.terms) != 1:
+        p.error("该命令需要一个明确的查询目标")
+    if a.command in ("var", "text", "find") and not a.terms:
+        p.error("请提供关键词")
+    if any(not t.strip() for t in a.terms) or (a.scope is not None and not a.scope.strip()):
+        p.error("查询条件不能为空")
+    if a.command in ("var", "text") and bool(a.scope) == a.all:
+        p.error("选择 --scope 对象 或 --all 指定搜索范围")
+    if a.command == "list" and a.terms:
+        p.error("list 不接收关键词，可用 find")
+    if not (1 <= a.limit <= 500 and a.offset >= 0 and 1 <= a.chars <= 500000):
+        p.error("limit 1..500, offset >= 0, chars 1..500000")
+    if a.segment is not None and (a.segment < 1 or a.command not in ("ladder", "draw")):
+        p.error("--segment 仅用于 ladder / draw，序号从 1 开始")
+    if a.command in ("members", "dat") and (a.scope or a.type or a.oem):
+        p.error("成员查询不读取 OEM，请直接按成员路径或名称筛选")
+    if ((a.command != "get" and (a.part or a.ext)) or
+            (a.command not in ("get", "dat") and a.field) or
+            (a.command not in ("text", "var") and a.all)):
+        p.error("请检查筛选选项是否适用于此查询")
+    return a
+
+
+class Query:
+    def __init__(self, a):
+        self.args = a
+        self.terms = [t.casefold() for t in a.terms]
+        self.by_id = defaultdict(list)
+        self.children = defaultdict(list)
+        self.files = defaultdict(list)
+        self.cov = {"opened": 0, "total_matches": 0, "skipped": [], "offset": a.offset}
+        self.out = {"query": {**vars(a), "archive": str(a.archive)}, "status": "not_found",
+                    "identity": None, "location": None, "matches": [], "evidence": [],
+                    "coverage": self.cov}
+        self.issues = Counter()
+        self.truncated = False
+
+    def issue(self, status, reason, entity=None, member=None):
+        self.issues[status] += 1
+        if len(self.cov["skipped"]) < 40:
+            self.cov["skipped"].append({"status": status, "reason": reason[:500], "member": member,
+                                        "identity": identity(entity) if entity else None})
+
+    def emit(self, record):
+        pos = self.cov["total_matches"]
+        self.cov["total_matches"] += 1
+        if not self.args.offset <= pos < self.args.offset + self.args.limit:
+            return
+        if "data" in record:
+            encoded = json.dumps(record["data"], ensure_ascii=False)
+            if len(encoded) > self.args.chars:
+                record["data"] = {"preview": encoded[:self.args.chars], "characters": len(encoded),
+                                  "truncated": True}
+                self.truncated = True
+        self.out["matches"].append(record)
+
+    def select(self, pool, term):
+        term = term.casefold()
+        exact = [i for i in pool if term in (self.entities[i][k].casefold()
+                                             for k in ("name", "DN", "id", "path"))]
+        if exact:
+            return exact
+        prefix = guid(term) or term
+        if not re.fullmatch(r"[a-f0-9-]{8,36}", prefix):
+            return []
+        return [i for i in pool if guid(self.entities[i]["id"]).startswith(prefix)]
+
+    def resolve(self, pool, term):
+        ids = self.select(pool, term)
+        if len(ids) == 1:
+            target = self.entities[ids[0]]
+            if not target["id"] or len(self.by_id[guid(target["id"]) or target["id"]]) == 1:
+                self.out["identity"] = identity(target)
+                return ids[0]
+        if ids:
+            for i in ids:
+                self.emit(identity(self.entities[i]))
+            self.issue("ambiguous", "目标不唯一，请核对完整 ID、类型、对象路径或重复 ID")
+        return None
+
+    def descendants(self, i, stop_at_pou=False):
+        yield i
+        for child in self.children[i]:
+            if not stop_at_pou or self.entities[child]["type"] not in POUS:
+                yield from self.descendants(child, stop_at_pou)
+
+    def bind(self, i):
+        """Collect verified member candidates without opening any payload."""
+        e = self.entities[i]
+        uid = guid(e["id"])
+        if e["id"] and len(self.by_id[uid or e["id"]]) > 1:
+            self.issue("ambiguous", "重复的实体 ID", e)
+            return []
+        names = self.files.get(uid, [])
+        if self.args.ext:
+            names = [n for n in names if n.casefold().endswith("." + self.args.ext)]
+        # A holder is a link, never a source member by itself.
+        refs = {v for j in [i] + self.children[i]
+                if j == i or self.entities[j]["type"] in HOLDERS
+                for v in path_references(self.project.nodes[j])}
+        if refs:
+            paths = set()
+            for ref in refs:
+                path = PurePosixPath(ref)
+                if path.is_absolute() or ".." in path.parts or ":" in ref:
+                    self.issue("error", "不支持外部或越界的显式引用", e)
+                    return []
+                candidates = {str(path), str(PurePosixPath(self.project.oem).parent / path)}
+                found = candidates.intersection(self.in_scope)
+                if not found:
+                    self.issue("partial", "显式路径无匹配成员", e)
+                    return []
+                paths.update(found)
+            if len(paths) != 1 or (names and not paths.issubset(names)):
+                self.issue("ambiguous", "显式引用与候选成员冲突", e)
+                return []
+            name = next(iter(paths))
+            if self.args.ext and not name.casefold().endswith("." + self.args.ext):
+                return []
+            names = [name]
+        if len(names) > 1:
+            self.issue("ambiguous", "同 ID 多成员，请核实归属或指定 --ext：" + ", ".join(names[:3]), e)
+            return []
+        return names
+
+    def payload(self, name, entity=None):
+        a = self.args
+        etype = entity["type"] if entity else ""
+        kind = etype + "/" + (entity["subtype"] if entity else "")
+        try:
+            raw = self.project.read(name)
+        except (ValueError, OSError) as exc:
+            self.issue(error_status(exc), str(exc), entity, name)
+            return
+        fmt, rows, warnings = parse_payload(raw, kind)
+        stats = {"member": name, "format": fmt, "size": len(raw), "sha256": sha256(raw).hexdigest(),
+                 "records": len(rows)}
+        if len(self.out["evidence"]) < 40:
+            self.out["evidence"].append(stats)
+        if fmt == "ladder":
+            stats.update(elements=dict(Counter(str(c.get("__type", "?")) for row in rows for c in row["CLs"])),
+                         VLs=sum(len(row.get("VLs", [])) for row in rows))
+        if fmt in ("unknown", "nrbf", "encrypted", "empty"):
+            state = {"unknown": "unsupported", "nrbf": "unsupported"}.get(fmt, fmt)
+            self.issue(state, " / ".join(warnings[:3]) or fmt, entity, name)
+            if fmt != "nrbf" or a.command != "dat":
+                return
+        elif warnings:
+            self.issue("partial" if rows else "error", " / ".join(warnings[:3]), entity, name)
+        if (etype == "Variables" and fmt != "slwd") or (etype == "PouBody" and fmt not in ("st", "ladder")):
+            self.issue("unsupported", "角色和实际载荷不符，无法确认声明或正文", entity, name)
+            return
+        if a.command in ("var", "text"):
+            rows = search_rows(fmt, rows, self.terms)
+        elif a.command in ("ladder", "draw"):
+            if fmt != "ladder":
+                self.issue("unsupported", "非可读梯形图", entity, name)
+                return
+            stats["topology"] = "unverified"
+        for row in rows:
+            if a.segment and a.segment != row.get("segment"):
+                continue
+            if a.field and a.field.casefold() not in json.dumps(row, ensure_ascii=False).casefold():
+                continue
+            if a.command == "draw":
+                row = dict(row, sketch=draw_segment(row), topology="unverified")
+            self.emit({"identity": identity(entity) if entity else None, "member": name,
+                       "location": row["location"], "format": fmt, "data": row})
+
+    def member_query(self):
+        names = self.project.members
+        if self.args.command == "members":
+            for name, size in names.items():
+                if not self.terms or any(t in name.casefold() for t in self.terms):
+                    self.emit({"member": name, "size": size})
+            return
+        key = self.terms[0]
+        candidates = [n for n in names if n.casefold().endswith(".dat")]
+        found = [n for n in candidates if n.casefold() == key]
+        if not found:
+            found = [n for n in candidates if PurePosixPath(n).name.casefold().startswith(key)]
+        if len(found) == 1:
+            self.out["location"] = found[0]
+            self.payload(found[0])
+        elif found:
+            for name in found:
+                self.emit({"member": name, "size": names[name]})
+            self.issue("ambiguous", "多个 DAT 候选，请指定完整成员路径")
+
+    def targets(self, pool):
+        a = self.args
+        entities = self.entities
+        if a.command in ("text", "var"):
+            role = "Variables" if a.command == "var" else "PouBody"
+            return [i for i in pool if entities[i]["type"] == role]
+        i = self.resolve(pool, self.terms[0])
+        if i is None:
+            return []
+        e = entities[i]
+        if e["type"] in {"PouIFLibraryHolder", "PouIFLibrary"}:
+            self.issue("library_reference", "库引用", e)
+            return []
+        if e["type"] in HOLDERS:
+            self.issue("unsupported", "Holder 是链接信息，需核对所属角色", e)
+            return []
+        part = "body" if a.command in ("draw", "ladder") else a.part
+        if e["type"] in POUS or part or e["type"] in ROLES:
+            roles = {"body": {"PouBody"}, "variables": {"Variables"}}.get(part, ROLES)
+            ids = [j for j in self.descendants(i, True) if entities[j]["type"] in roles]
+            if not ids:
+                self.issue("partial", "未定位到请求的子角色", e)
+            elif part == "both" and {entities[j]["type"] for j in ids} != ROLES:
+                self.issue("partial", "缺少声明或正文角色", e)
+            return ids
+        # A configuration node can own a member or group children with distinct GUIDs.
+        def has_file(j):
+            child = entities[j]
+            return bool(self.files.get(guid(child["id"]))) or any(path_references(self.project.nodes[j]))
+        if has_file(i):
+            return [i]
+        ids = [j for j in self.descendants(i, True) if entities[j]["type"] not in HOLDERS and has_file(j)]
+        if not ids:
+            self.issue("partial", "没有匹配的直接载荷，仍需核对工程配置", e)
+        return ids
+
+    def execute(self):
+        a = self.args
+        self.cov["members"] = len(self.project.members)
+        if a.command in ("members", "dat"):
+            return self.member_query()
+        oems = [n for n in self.project.members if n.casefold().endswith(".oem")]
+        if not a.oem and len(oems) > 1:
+            self.issue("ambiguous", "请用 --oem 指定完整成员路径")
+            for name in oems:
+                self.emit({"member": name})
+            return
+        self.project.load_oem(a.oem)
+        self.entities = self.project.entities
+        self.out["location"] = self.project.oem
+        self.cov.update(entities=len(self.entities), index_bytes=self.project.read_bytes[self.project.oem])
+        for i, entity in enumerate(self.entities):
+            self.by_id[guid(entity["id"]) or entity["id"]].append(i)
+            self.children[entity["parent"]].append(i)
+        pool = range(len(self.entities))
+        if a.scope:
+            scope = self.resolve(pool, a.scope.casefold())
+            if scope is None:
+                return
+            pool = list(self.descendants(scope, self.entities[scope]["type"] in POUS))
+        if a.type:
+            pool = [i for i in pool if self.entities[i]["type"].casefold() == a.type.casefold()]
+        if a.command == "list":
+            self.out["evidence"] = [{"types": dict(Counter(self.entities[i]["type"] for i in pool))}]
+            return
+        if a.command == "find":
+            exact = self.select(pool, self.terms[0]) if len(self.terms) == 1 else []
+            if len(exact) > 1:
+                self.issue("ambiguous", "多个精确匹配，请按 ID 或父级路径消歧")
+            for i in exact or pool:
+                obj = identity(self.entities[i])
+                if exact or any(t in value.casefold() for t in self.terms for value in obj.values()):
+                    self.emit(obj)
+            return
+        # Only bind to members in the selected OEM tree when the ZIP holds several projects.
+        self.in_scope = set(self.project.members)
+        if len(oems) > 1:
+            root = PurePosixPath(self.project.oem).parent
+            others = {PurePosixPath(n).parent for n in oems if n != self.project.oem}
+            if root in others:
+                self.issue("ambiguous", "多个 OEM 共用成员目录，需补充成员归属证据")
+                return
+            self.in_scope = {n for n in self.in_scope if
+                             next((p for p in PurePosixPath(n).parents if p == root or p in others), None) == root}
+        for name in sorted(self.in_scope):
+            path = PurePosixPath(name)
+            key = guid(path.stem)
+            if key and path.suffix.casefold() in PAYLOADS:
+                self.files[key].append(name)
+        targets = self.targets(pool)
+        self.cov["target_entities"] = len(targets)
+        if not targets and a.scope and a.command in ("text", "var"):
+            self.issue("partial", "指定范围内未定位到目标角色，未检索载荷")
+        for i in targets:
+            e = self.entities[i]
+            before = sum(self.issues.values())
+            names = self.bind(i)
+            if not names and sum(self.issues.values()) == before:
+                self.issue("partial", "缺少对应成员或扩展名不匹配", e)
+            for name in names:
+                self.payload(name, e)
+
+    def run(self):
+        try:
+            with Project(self.args.archive) as self.project:
+                self.execute()
+        except (OSError, ValueError, RecursionError) as exc:
+            self.issue(error_status(exc), str(exc))
+        if hasattr(self, "project"):
+            reads = self.project.read_bytes
+            self.cov.update(opened=len(reads), read_bytes=sum(reads.values()),
+                            opened_paths=list(reads)[:40], paths_truncated=len(reads) > 40)
+        total = self.cov["total_matches"]
+        end = self.args.offset + len(self.out["matches"])
+        page = self.args.offset > 0 or end < total
+        self.cov.update(issues=dict(self.issues), truncated=page or self.truncated,
+                        next_offset=end if end < total else None)
+        candidates_only = "ambiguous" in self.issues and not self.out["evidence"]
+        if len(self.issues) == 1 and (not total or candidates_only or self.args.command == "dat"):
+            status = next(iter(self.issues))
+        elif self.issues or page or self.truncated:
+            status = "partial"
+        elif total or self.args.command == "list":
+            status = "complete"
+        else:
+            status = "not_found"
+        self.out["status"] = status
+        return self.out
+
+
+if __name__ == "__main__":
+    result = Query(arguments()).run()
+    sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
+    print(json.dumps(result, ensure_ascii=False, allow_nan=False))
+    sys.exit(0 if result["status"] in ("complete", "not_found", "empty") else 2)

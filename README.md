@@ -1,85 +1,55 @@
-# plc-learning-skill
+# PLC-Skill
 
-面向各品牌真实 PLC 程序与工程的学习、讲解和分析技能：把可读的 ST/SCL、梯形图（LD/LAD）、功能块图（FBD）、顺序功能图（SFC）、指令表（IL/STL）等材料拆解成可核对、可复习的学习内容，讲清条件、执行顺序、状态变化与模块交接，保留源码原样，标出证据边界。西门子、欧姆龙、倍福、台达是当前品牌资料整理方向，不限制其它品牌的可读代码分析；专有格式解析、指令语义和运行行为按产品线、格式及版本分别核验。
+两个独立的 PLC 技能。可以只安装其中一个，也可以同时安装，由模型根据请求选择。
 
-本仓库既是技能本体，也是它的版本管理记录。
+| 技能 | 适用材料与用途 | 示例 |
+|---|---|---|
+| [plc-code-explainer](skills/plc-code-explainer/SKILL.md) | 多品牌可读源码、导出和梯形图，讲解执行条件、读写关系和扫描周期，生成学习手册 | 这段 ST 中条件变假后，为什么输出仍保持上次的值？ |
+| [plc-omron-code-locator](skills/plc-omron-code-locator/SKILL.md) | 欧姆龙 Sysmac Studio SMC2 工程，定位对象、声明、正文和配置，给出证据位置与覆盖范围 | 在这个 SMC2 中找到 FB_Count，只返回声明和原始正文。 |
 
-## 目录
+## 本地安装
 
-| 路径 | 用途 |
-|---|---|
-| `SKILL.md` | 技能入口：路由、硬约束、交付门槛 |
-| `references/` | 按需加载的规范与模板（手册结构、代码解读、注释质量、工作流等） |
-| `scripts/` | 校验与检查器（结构、模板索引、注释、代码完整性、版式） |
-| `evals/` | 离线回归、合成夹具与人工行为验收清单 |
-| `CHANGELOG.md` | 版本变更记录，按“未发布”维护，发布时另行确认版本 |
-| `.githooks/` | 提交门禁 |
-| `_backup/`、`_preview/`、`.ai/` | 本地工作数据，不进版本库 |
+将 `skills/` 中所需的整个技能文件夹复制到宿主的技能目录，或在那里解压对应的 ZIP。确认目录结构为 `<技能目录>/<技能名>/SKILL.md`。更新已有版本前先备份旧目录，避免同时启用同一技能的新旧入口。
 
-## 维护流程
+- Hermes 使用 `$HERMES_HOME/skills/`。可用 `hermes skills list --enabled-only` 核对。
+- Codex 项目级技能放在目标项目的 `.agents/skills/`。技能名称与目录名称保持一致。
+- 讲解技能的脚本使用 Python 3.9+。严格 Markdown 校验还需安装 [渲染依赖](skills/plc-code-explainer/scripts/requirements-markdown.txt)。
+- 定位技能自带离线查询脚本，使用 Python 3.9+ 标准库。两个技能都只读用户的原始材料。
 
-改动前先读 `references/workflow.md` 的「技能维护与成果保护」，并按其要求把整份技能复制到目录外备份、逐文件记录 SHA-256。备份不替代提交，提交也不替代备份。
+## 查询欧姆龙工程
 
-改动后跑五条维护校验（不改 PLC 程序、不覆盖既有夹具）：
+从仓库根目录运行以下示例，把示例路径、对象名和变量名换成实际值。
 
-```bash
-PYTHONDONTWRITEBYTECODE=1 PYTHONUTF8=1 python -X utf8 -B evals/run.py
-PYTHONDONTWRITEBYTECODE=1 PYTHONUTF8=1 python -X utf8 -B scripts/validate_skill.py . --strict
-PYTHONDONTWRITEBYTECODE=1 PYTHONUTF8=1 python -X utf8 -B scripts/validate_template_index.py
-PYTHONDONTWRITEBYTECODE=1 PYTHONUTF8=1 python -X utf8 -B scripts/validate_template_format.py .
-git diff --check
+```sh
+python -B -X utf8 skills/plc-omron-code-locator/scripts/smc2_query.py "sample.smc2" find "Main"
+python -B -X utf8 skills/plc-omron-code-locator/scripts/smc2_query.py "sample.smc2" get "Main" --part body
+python -B -X utf8 skills/plc-omron-code-locator/scripts/smc2_query.py "sample.smc2" text "xReady" --scope "Main"
 ```
 
-Windows 上必须显式用 UTF-8 运行，否则默认代码页会让中文与表情样例读写报编码错，看起来像测试失败。
+更多用法见 [按范围查询 SMC2](skills/plc-omron-code-locator/references/zip-query-paths.md)。草图仅表示梯形图元素坐标。NRBF 二进制仅识别签名，私有流和受保护的程序体不作解码。
 
-回归报告须区分环境限制、可复现的基线失败和改动引入的问题。Windows 账户缺少符号链接权限时，相关用例可能报 `WinError 1314`；应记录实际环境与用例结果，不把某次运行状态写成所有环境的既定失败，也不能把未执行项合并为「全部通过」。
+## 验证与打包
 
-## Markdown 格式与渲染门禁
+在仓库根目录执行。以下命令重新生成 `dist/` 中的两个同名 ZIP。
 
-格式以 CommonMark 加管道表格扩展为准；不以编辑器预览截图或「至少生成一张表」代替逐表验收。首次运行先安装解析器依赖：
-
-```bash
-python -m pip install -r scripts/requirements-markdown.txt
-python -B scripts/markdown_syntax.py .
-python -B scripts/check_markdown_format.py 讲解稿.md --strict --json
+```sh
+python -m pip install -r skills/plc-code-explainer/scripts/requirements-markdown.txt
+python -B -m unittest discover -s tests
+python -B skills/plc-code-explainer/scripts/validate_skill.py skills/plc-code-explainer --strict --runtime
+python -B skills/plc-code-explainer/scripts/validate_skill.py skills/plc-omron-code-locator --runtime
+python -B skills/plc-code-explainer/scripts/validate_template_index.py skills/plc-code-explainer/references/template-index.md
+python -B skills/plc-code-explainer/scripts/validate_template_format.py skills/plc-code-explainer
+python -B tools/package_skills.py
 ```
 
-整包检查覆盖 `SKILL.md`、`README.md`、`CHANGELOG.md`、`references/**/*.md` 与 `templates/**/*.md`；测试负例、开发计划不混入交付格式验收。报告逐张列出已解析表格的起止行、列数与行数，并检查疑似表格是否遗漏，拒绝列截断/补空、正文被吞成表行、HTML 吞表、隐藏占位标签、标题/列表/围栏空行问题。单篇格式命令另核对本地链接、显式锚点和引用式链接。严格技能校验自动执行整包语法检查与既有本地链接检查；缺解析器会报错，不能当作通过。
+两个包各自只包含一个技能目录。定位技能的查询验收方法见 [测试提示](skills/plc-omron-code-locator/references/test-prompts.md)。用授权的脱敏工程复查成员位置、原文、同名候选和未读取范围。
 
-这是指定 Markdown 方言的确定性验收，不保证所有编辑器、Telegram 消息或专用插件的呈现完全相同；Mermaid 图形布局、外部网页可访问性和 PLC 语义需要各自验证。
+## 分支维护
 
-## Git 约定
+本分支的两个技能分别从 `skills/` 下的同名目录安装。用 `tests/` 验证双技能版本，用 `tools/package_skills.py` 分别打包。Git 只跟踪源码，生成的 ZIP 留在本地。
 
-- 主干分支 `main`，只做本地提交；推送、打标签、发布需要当前任务的明确授权。
-- 换行统一 LF，`.gitattributes` 对 `evals/fixtures/` 关闭文本转换，保证夹具逐字节保真；换行漂移按缺陷处理。
-- 一个提交只承载一类变化：规则与其配套模板、样例、测试同属一次；测试输出、压缩包、审计日志不进提交。
-- 提交前用 `git status` 与 `git diff --staged` 核对范围，提交后核对 `HEAD`、文件清单与工作区干净。
-- 需要回退时用 `git revert` 或从目录外备份恢复；不用 `reset --hard`、`clean -fdx` 或强制推送清理现场。
+原单技能版本的维护资料和回归用例保留在 `docs/` 和 `evals/`。其中依赖根目录 `SKILL.md` 的用例适用于 `main` 的单技能布局。Git 隐私检查仍使用 [仓库维护门禁](docs/maintenance/governance.md)。
 
-### 提交标题
+## 可选命令行工具
 
-```text
-<type>(<scope>): <中文说明>
-```
-
-`type` 取 `feat` `fix` `docs` `refactor` `chore` `merge` `perf` `release` `revert` `test` `build`（兼容既有 `ci`、`style`）；scope 只用小写英文/数字/点/连字符/下划线。标题含中文且不超过 100 字符，空行后至少一条 `- ` 分条正文。`.githooks/commit-msg` 同时检查消息隐私。
-
-### 钩子
-
-新克隆先执行 `python3 -B scripts/hooks.py install`（检测到宿主隐私钩子时会建立 `privacy.originalHooksPath` 委托；无宿主时用 `install --local-only`），再执行 `git config commit.template .gitmessage`。只有无宿主的临时仓库才可直接 `git config core.hooksPath .githooks`——那会绕开宿主全局钩子链。钩子不会随 clone 自动启用：
-
-- `pre-commit`：扫描整个真实暂存树，拒绝私有标识/源码哈希指纹、凭据、IP、本机绝对路径、个人邮箱、二进制和本地产物；再跑严格结构、模板索引和暂存区空白检查。`git add -f` 不能豁免隐私检查。完整回归按需用 `SKILL_PRECOMMIT_FULL=1 git commit ...`。
-- `commit-msg`：校验英文 type、小写 scope、中文标题、空行及分条正文，并扫描消息隐私。
-- `pre-push`：扫描拟推引用的全部祖先与消息，已提交后删除的隐私也阻断；禁止删除远端引用、非快进及移动已有远端标签。
-
-钩子会挑一个可用的 Python 3.9+；Windows 上 `python3` 常被应用商店存根占用并静默返回失败，因此不能只凭命令存在就采用。隐私门禁失败必须先修复，不得用 `--no-verify`、更换 hooksPath 或修改策略绕过。首次推送前跑 `python3 -B scripts/git_privacy_gate.py audit`，扫描包括不可达对象的本地对象库。策略只保存不可逆哈希，不存私有源码。
-
-本地钩子无法阻止有权限者主动绕过；接入远端后须另设分支/标签保护与 CI 同等检查。只有明确授权才推送、打标签或发布。
-
-### 版本
-
-日常开发统一记录在 `CHANGELOG.md` 的“未发布”，不自动升版。仅在用户确认发布时确定本技能的发布版本；模板格式版本按模板索引独立维护，不与技能发布版本混用。
-
-## 边界
-
-这是只读的学习与分析技能：不改 PLC 程序、不下载、不强制 I/O、不旁路保护、不替代实机验证。资料不足时明确标成未知或假设，不补造调用关系、工艺意图与运行结果。
+[欧姆龙工具](tools/omron/omron-smc2-xml-workflow.md) 保留原仓库的归档清点和特定布局下单个 ST 功能块查询能力。它们留在仓库中，两个技能可单独使用。显式导出 Markdown 时，工具会使用仓库内的讲解文档校验器。

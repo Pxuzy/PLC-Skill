@@ -1,0 +1,350 @@
+"""Read already size-limited SMC2 members. Never load vendor classes or follow references."""
+
+import codecs
+import json
+import re
+import xml.etree.ElementTree as ET
+from collections import Counter
+
+NRBF_MAGIC = b"\x00\x01\x00\x00\x00\xff\xff\xff\xff"
+_BOMS = ((codecs.BOM_UTF32_LE, "utf-32-le"), (codecs.BOM_UTF32_BE, "utf-32-be"),
+         (codecs.BOM_UTF16_LE, "utf-16-le"), (codecs.BOM_UTF16_BE, "utf-16-be"))
+_SENSITIVE = re.compile(
+    r"pass(?:word|phrase|wd)|pwd|token|secret|(?:api|private|access)[-_\s]*key|"
+    r"connectionstring|密码|口令|私钥|密钥|令牌", re.I)
+
+
+def _decode(raw):
+    for bom, name in _BOMS:
+        if raw.startswith(bom):
+            return raw[len(bom):].decode(name), name
+    return raw.decode("utf-8-sig"), "utf-8"
+
+
+class _Tree(ET.TreeBuilder):
+    count = depth = 0
+
+    def doctype(self, name, pubid, system):
+        raise ValueError("XML 禁用 DTD 和实体声明")
+
+    def start(self, tag, attrs):
+        self.depth += 1
+        self.count += 1
+        if self.depth > 128 or self.count > 200_000:
+            raise ValueError("XML 层数或节点数超限")
+        return super().start(tag, attrs)
+
+    def end(self, tag):
+        self.depth -= 1
+        return super().end(tag)
+
+
+def _xml(text, encoding=None):
+    # Do not let the XML driver auto-detect unmarked UTF-16/32.
+    if "\0" in text:
+        raise ValueError("XML 含 NUL 或缺少编码 BOM")
+    text = text.lstrip(" \t\r\n")
+    declaration = re.match(r"""<\?xml\s[^?]*?\bencoding\s*=\s*["']([^"']+)""", text)
+    if declaration and encoding:
+        name = declaration[1].lower().replace("-", "")
+        base = encoding.removesuffix("-le").removesuffix("-be")
+        if name not in (encoding.replace("-", ""), base.replace("-", "")):
+            raise ValueError("XML 声明与 UTF-8 或带 BOM 的 UTF-16/32 编码不符")
+    try:
+        return ET.fromstring(text, parser=ET.XMLParser(target=_Tree()))
+    except ET.ParseError as exc:
+        raise ValueError(f"XML 解析失败 {exc}") from exc
+
+
+def safe_xml(raw: bytes) -> ET.Element:
+    """Return a tree or raise ValueError, including on invalid bytes or DTDs."""
+    return _xml(*_decode(raw))
+
+
+def _local(name):
+    return name.rsplit("}", 1)[-1]
+
+
+def _redact(node, inherited=False):
+    sensitive = inherited or _SENSITIVE.search(_local(node.tag)) or any(
+        _local(k).lower() in ("key", "name") and _SENSITIVE.search(v) for k, v in node.items())
+    changed = False
+    for key in node.attrib:
+        if sensitive or _SENSITIVE.search(_local(key)):
+            node.set(key, "[redacted]")
+            changed = True
+    if sensitive and node.text:
+        node.text = "[redacted]"
+        changed = True
+    if inherited and node.tail:
+        node.tail = "[redacted]"
+        changed = True
+    for child in node:
+        changed |= _redact(child, sensitive)
+    return changed
+
+
+def _walk(node, path="", index=1):
+    path += f"/{_local(node.tag)}[{index}]"
+    if len(path) > 4096:
+        raise ValueError("XML 路径过长")
+    yield node, path
+    counts = Counter()
+    for child in node:
+        tag = _local(child.tag)
+        counts[tag] += 1
+        yield from _walk(child, path, counts[tag])
+
+
+def _encrypted(root, path):
+    info = {"location": path}
+    for node in root.iter():
+        for key, value in [*node.items(), (node.tag, node.text)]:
+            if _local(key) in ("EncryptionLock", "Checksum") and value:
+                info[_local(key)] = value[:80]
+    return "encrypted", [info], []
+
+
+def _xml_payload(root, kind):
+    rows = []
+    model = None
+    for node, path in _walk(root):
+        tag = _local(node.tag)
+        if tag == "EncryptedFile":
+            return _encrypted(node, path)
+        if tag == "StructuredTextModel":
+            model = node, path
+        if model and path.startswith(model[1] + "/") and tag == "Text":
+            rows.append({"location": path, "text": "".join(node.itertext())})
+    if model:
+        if any(row["text"].strip() for row in rows):
+            return "st", rows, []
+        node, path = model
+        source = node.text or ""
+        if not source.strip():
+            if any(_local(child.tag) != "Text" or (child.tail or "").strip() for child in node):
+                return "unknown", [], [f"{path} 无法确认 ST 正文结构"]
+            return "empty", [], []
+        if any(_local(k) == "type" and v.split(":")[-1] == "string" for k, v in node.items()):
+            if source.lstrip().startswith("<"):
+                inner = _xml(source)
+                if _local(inner.tag) == "EncryptedFile":
+                    return _encrypted(inner, path + "/string/EncryptedFile[1]")
+            elif re.search(r":=|\b(?:THEN\b|RETURN\s*;|\w+\s*\([^;()]*\)\s*;)", source, re.I):
+                return "st", [{"location": path + "/string", "text": source}], []
+        return "unknown", [], [f"{path} 无法确认 ST 字符串正文"]
+    if ("Variables" in kind.split("/") and _local(root.tag) == "Variables"
+            and not len(root) and not (root.text or "").strip()):
+        return "empty", [], []
+    for node, path in _walk(root):
+        row = {"location": path, "tag": _local(node.tag),
+               "attributes": node.attrib, "text": node.text or ""}
+        if node.tag != row["tag"]:
+            row["qname"] = node.tag
+        if (node.tail or "").strip():
+            row["tail"] = node.tail
+        rows.append(row)
+    return "xml", rows, []
+
+
+def _slwd(text):
+    lines = text.splitlines(keepends=True)
+    rows, issues = [], []
+    group = ""
+    i = 0
+    while i < len(lines):
+        if len(rows) >= 100_000 or len(issues) >= 1_000:
+            issues.append(f"L{i + 1} 起声明或异常数超限，未解析")
+            break
+        line = lines[i].lstrip().rstrip("\r\n")
+        i += 1
+        if line.startswith("+GN="):
+            group = line[4:].split("\t", 1)[0]
+            continue
+        if not line.startswith("++D="):
+            if line.startswith("++") or (line and not line.startswith(("[SLWD", "/SLWD", "_", "+"))):
+                issues.append(f"L{i} 无法识别的 SLWD 声明")
+            continue
+        start = i
+        while i < len(lines) and not lines[i].lstrip().startswith("+"):
+            i += 1
+        location = f"L{start}" if i == start else f"L{start}-{i}"
+        dtype, *columns = line[4:].split("\t")
+        row = {"D": dtype, "GN": group, "location": location,
+               "raw": "".join(lines[start - 1:i]).removesuffix("\n").removesuffix("\r")}
+        for part in columns:
+            key, sep, value = part.partition("=")
+            if not sep or not key or key in row or key in ("group", "comment"):
+                if part:
+                    issues.append(f"{location} SLWD 字段缺键或重复，见原文")
+            else:
+                row[key] = value
+        if not dtype.strip() or not row.get("N", "").strip():
+            issues.append(f"{location} 缺少 D 或 N")
+        if group and row.get("G") and row["G"] != group:
+            issues.append(f"{location} 显式 G 与上下文 GN 不一致")
+        row["group"] = row.get("G") or group
+        row["comment"] = row.get("Com", "").replace("$t", " ")
+        rows.append(row)
+    return ("slwd" if rows or issues else "empty"), rows, issues
+
+
+def _skip_bad(text, start):
+    """Find a safe next boundary, never split on braces inside a quoted TXT."""
+    opening = text[start]
+    if opening not in "{[":
+        pos = text.find("{", start + 1)
+        return len(text) if pos < 0 else pos
+    closing = "}" if opening == "{" else "]"
+    depth = 0
+    quoted = escaped = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if quoted:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                quoted = False
+        elif ch == '"':
+            quoted = True
+        elif ch == opening:
+            depth += 1
+        elif ch == closing:
+            depth -= 1
+            if not depth:
+                return i + 1
+    return len(text)
+
+
+def _object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("JSON 键重复")
+    return obj
+
+
+_STRICT = json.JSONDecoder(object_pairs_hook=_object)
+_RELAXED = json.JSONDecoder(strict=False, object_pairs_hook=_object)
+
+
+def _read_doc(text, start):
+    try:
+        obj, end = _STRICT.raw_decode(text, start)
+        return obj, end, ""
+    except json.JSONDecodeError as exc:
+        if exc.pos >= len(text) or text[exc.pos] not in "\r\n\t":
+            raise
+        # Some exports put literal line breaks in IST.TXT. Retain the strict error offset.
+        obj, end = _RELAXED.raw_decode(text, start)
+        return obj, end, f"字符 {exc.pos} 存在未转义的换行或 TAB，已兼容读取"
+
+
+def _ladder(text, kind):
+    rows, issues = [], []
+    pos = number = 0
+    while pos < len(text):
+        if text[pos].isspace() or text[pos] == "\ufeff":
+            pos += 1
+            continue
+        if number >= 50_000 or len(issues) >= 1_000:
+            issues.append(f"段数或异常数超限，字符 {pos} 起未解析")
+            break
+        start = pos
+        number += 1
+        try:
+            obj, pos, warning = _read_doc(text, start)
+            # Reject non-finite numbers and lone surrogates before CLI serialization.
+            json.dumps(obj, allow_nan=False, ensure_ascii=False).encode("utf-8")
+        except (ValueError, RecursionError) as exc:
+            pos = _skip_bad(text, start)
+            issues.append(f"segment[{number}] chars[{start}:{pos}] JSON 未解析 {exc}")
+            continue
+        location = f"segment[{number}] chars[{start}:{pos}]"
+        if warning:
+            issues.append(f"{location} {warning}")
+        if not isinstance(obj, dict) or not isinstance(obj.get("CLs"), list):
+            issues.append(f"{location} 缺少 CLs 数组")
+            continue
+        for field in ("CLs", "VLs"):
+            items = obj.get(field, [])
+            if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+                issues.append(f"{location} {field} 结构异常")
+                break
+        else:
+            if any(not isinstance(c.get("__type"), str) for c in obj["CLs"]):
+                issues.append(f"{location} CLs 元素缺少有效 __type")
+            if "segment" in obj or "location" in obj:
+                issues.append(f"{location} 存在重名定位字段，使用实际段序及字符坐标")
+            rows.append({**obj, "location": location, "segment": number})
+    fmt = "ladder" if rows or "Ladder" in kind or '"CLs"' in text else "unknown"
+    return fmt, rows, issues
+
+
+def parse_payload(raw: bytes, kind: str) -> tuple[str, list[dict], list[str]]:
+    """Identify by content first. Positions index decoded characters or original bytes."""
+    offset = len(codecs.BOM_UTF8) if raw.startswith(codecs.BOM_UTF8) else 0
+    if raw.startswith(NRBF_MAGIC, offset):
+        header = {"location": f"bytes[{offset}:{offset + len(NRBF_MAGIC)}]",
+                  "signature": NRBF_MAGIC.hex().upper()}
+        return "nrbf", [header], ["NRBF 仅匹配头部签名，未反序列化"]
+    try:
+        text, encoding = _decode(raw)
+        head = text.lstrip()
+        if not head:
+            return "empty", [], []
+        if "\0" in text:
+            raise ValueError("含 NUL 或缺少编码 BOM")
+        if head.startswith("<"):
+            root = _xml(text, encoding)
+            redacted = _redact(root)
+            fmt, rows, issues = _xml_payload(root, kind)
+            if redacted:
+                issues.append("已隐藏 XML 敏感字段值，如需核对请在本地查看")
+            return fmt, rows, issues
+        if re.match(r"(?:\[SLWD(?:[ \t][^\]\r\n]*)?\]|/SLWD(?:[ \t][^\r\n]*)?)(?=\s|$)", head):
+            return _slwd(text)
+        if head.startswith(("{", "[")) or "Ladder" in kind:
+            return _ladder(text, kind)
+    except ValueError as exc:
+        return "unknown", [], [str(exc)]
+    return "unknown", [], ["未识别的载荷格式"]
+
+
+def draw_segment(segment: dict) -> str:
+    """Bounded, sparse X/Y preview. Empty cells do not imply wiring."""
+    cells = {}
+    skipped = 0
+    lines = ["X/Y  HL=--- VL=|  (coordinate preview only)"]
+    for key in ("CLs", "VLs"):
+        items = segment.get(key, [])
+        skipped += max(0, len(items) - 80)
+        for item in items[:80]:
+            x, y = item.get("X"), item.get("Y")
+            if not all(type(n) is int and abs(n) < 1_000_000 for n in (x, y)):
+                skipped += 1
+                continue
+            typ = item.get("__type", "?")
+            value = item.get("Var") or item.get("Name") or item.get("Label")
+            label = str(typ)[:8] + (":" + value[:12] if isinstance(value, str) else "")
+            if typ == "LD" and item.get("Not") is True:
+                label = "!" + label
+            if typ == "HL":
+                label = "---"
+            previous = cells.get((x, y), "")
+            cells[x, y] = "|" + previous if key == "VLs" else previous + label
+    xs = sorted({x for x, y in cells})[:8]
+    ys = sorted({y for x, y in cells})[:16]
+    lines.append(" " * 9 + "".join(f"X{x:<15}" for x in xs))
+    for y in ys:
+        line = f"Y{y:<8}"
+        for x in xs:
+            label = "".join(c if c.isprintable() else "?" for c in cells.pop((x, y), ""))
+            if len(label) > 15:
+                label = label[:14] + "~"
+            line += f"{label:<16}"
+        lines.append(line.rstrip())
+    if cells or skipped:
+        lines.append(f"Omitted: {len(cells)} cells, {skipped} items (limits or missing X/Y)")
+    return "\n".join(lines)

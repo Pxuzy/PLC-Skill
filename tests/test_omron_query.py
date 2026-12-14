@@ -1,0 +1,174 @@
+"""End-to-end CLI checks using only synthetic offline archives."""
+import hashlib
+import json
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import UUID
+from zipfile import ZipFile
+
+SCRIPT = Path(__file__).resolve().parents[1] / "skills/plc-omron-code-locator/scripts/smc2_query.py"
+
+
+def uid(n):
+    return str(UUID(int=n))
+
+
+def fixture():
+    return {
+        "meta.log": "unrelated first entry",
+        "s/core.oem": f"""<sysmac xmlns="urn:test">
+          <Entity id="{uid(1)}" type="Program" name="Main" DN="主程序">
+            <ChildEntities>
+              <Entity name="声明" id="{uid(2)}" type="Variables"/>
+              <Entity name="Cycle" subtype="StructuredText" id="{uid(3)}" type="PouBody"/>
+              <Entity name="Cycle" id="{uid(4)}" type="PouBody" subtype="MultipartLadder"/>
+            </ChildEntities>
+          </Entity>
+          <Entity name="Tasks" type="TaskConfiguration" id="{uid(5)}">
+            <Entity name="Job" id="{uid(6)}" type="NexTask"/>
+          </Entity>
+          <Entity type="Program" name="Other" id="{uid(7)}">
+            <Entity type="PouBody" id="{uid(8)}" name="Missing"/>
+          </Entity>
+          <Entity type="PouBody" id="{uid(9)}" name="Secret"/>
+        </sysmac>""",
+        f"s/{uid(2)}.xml": "[SLWD version=1.0]\r\n+GN=VAR\r\n++D=BOOL\tN=xSample\tAT=%I0.00\tCom=中文$t说明",
+        f"s/{uid(2)}.BookmarkGroup": "<ignored/>",
+        f"s/{uid(3)}.xml": "<StructuredTextModel><Text>a:=1;&#xD;b:=xSample;</Text>"
+                          "<Text>x:=i &lt; 5; // &amp;lt;</Text></StructuredTextModel>",
+        f"s/{uid(4)}.xml": '\ufeff{"CMT":"文字说明","CLs":[{"__type":"LD","Var":"xSample","X":1,"Y":1}],'
+                          '"VLs":[{"X":2,"Y":1}],"RRI":4,"LRI":0}'
+                          '{"CLs":[{"__type":"IST","TXT":"// { }\\nheld:=xSample;"},'
+                          '{"__type":"FB","Name":"Demo","In":[{"Arg":"IN","Var":"xSample"}]}]}',
+        f"s/{uid(6)}.xml": '<data><Programs><AssociatedProgramData ProgramName="Main" SequenceNumber="2"/></Programs></data>',
+        f"s/{uid(6)}.dat": '\ufeff  <MdpModule><PdoMapping Index="3"><PdoEntry BitOffset="1"/></PdoMapping></MdpModule>',
+        f"s/{uid(9)}.xml": '<EncryptedFile>protected-text</EncryptedFile>',
+        "s/a1b2c3d4.dat": bytes.fromhex("0001000000FFFFFFFF") + b"Sample.Core",
+    }
+
+
+class QueryTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.archive = Path(temp.name) / "示例 工程.smc2"
+        self.data = fixture()
+
+    def run_query(self, *args):
+        with ZipFile(self.archive, "w") as z:
+            for key, value in self.data.items():
+                z.writestr(key, value)
+        before = hashlib.sha256(self.archive.read_bytes()).digest()
+        run = subprocess.run([sys.executable, "-B", str(SCRIPT), str(self.archive), *args],
+                             cwd=self.archive.parent, capture_output=True, encoding="utf8")
+        self.assertIn(run.returncode, (0, 2), run.stderr)
+        self.assertEqual(before, hashlib.sha256(self.archive.read_bytes()).digest())
+        self.assertEqual(list(self.archive.parent.iterdir()), [self.archive])
+        result = json.loads(run.stdout)
+        self.assertTrue({"query", "matches", "identity", "location", "status", "coverage", "evidence"} <= result.keys())
+        return result
+
+    def test_minimal_reads_and_ambiguity(self):
+        self.assertEqual(self.run_query("members", ".dat")["coverage"]["opened"], 0)
+        self.assertEqual(self.run_query("list")["coverage"]["opened"], 1)
+        found = self.run_query("find", "主程序")
+        self.assertEqual(found["matches"][0]["path"], "/Main")
+        self.assertEqual(found["coverage"]["opened"], 1)
+        for key in ("Cycle", "00000000"):
+            result = self.run_query("get", key)
+            self.assertEqual(result["status"], "ambiguous")
+            self.assertEqual(result["coverage"]["opened"], 1)
+
+    def test_roles_scope_and_escaping(self):
+        result = self.run_query("get", "Main", "--part", "body")
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(result["coverage"]["opened"], 3)
+        self.assertEqual(len(result["matches"]), 4)
+        self.assertEqual(result["matches"][0]["data"]["text"].splitlines(), ["a:=1;", "b:=xSample;"])
+        self.assertIn("&lt;", result["matches"][1]["data"]["text"])
+        result = self.run_query("var", "中文", "%I0.00", "--scope", "Main")
+        self.assertEqual(result["coverage"]["opened"], 2)
+        self.assertEqual(result["matches"][0]["data"]["N"], "xSample")
+        self.assertEqual(len(result["matches"]), 1)
+        result = self.run_query("text", "xSample", "--scope", "Main")
+        self.assertEqual(result["coverage"]["opened"], 3)
+        self.assertEqual(len(result["matches"]), 4)
+        self.assertIn("In[0].Var", json.dumps(result))
+        self.assertEqual(self.run_query("text", "absent", "--scope", "Main")["status"], "not_found")
+        self.assertEqual(self.run_query("text", "absent", "--all")["status"], "partial")
+
+    def test_segments_and_preview(self):
+        result = self.run_query("ladder", uid(4), "--limit", "1")
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["coverage"]["total_matches"], 2)
+        result = self.run_query("draw", uid(4), "--segment", "1")
+        self.assertIn("sketch", result["matches"][0]["data"])
+        self.assertEqual(self.run_query("ladder", uid(4), "--segment", "99")["status"], "not_found")
+
+    def test_config_and_dat(self):
+        result = self.run_query("get", "Tasks", "--ext", "xml")
+        self.assertIn("SequenceNumber", json.dumps(result))
+        self.assertEqual(result["coverage"]["opened"], 2)
+        result = self.run_query("dat", uid(6))
+        self.assertIn("BitOffset", json.dumps(result))
+        self.assertEqual(result["coverage"]["opened"], 1)
+        result = self.run_query("dat", "a1b2c3d4")
+        self.assertEqual(result["status"], "unsupported")
+        self.assertIn("nrbf", json.dumps(result).lower())
+        result = self.run_query("get", "Secret")
+        self.assertEqual(result["status"], "encrypted")
+        self.assertNotIn("protected-text", json.dumps(result))
+
+    def test_role_reference_conflict(self):
+        self.data["s/core.oem"] = self.data["s/core.oem"].replace('name="声明"', f'name="声明" SourcePath="{uid(3)}.xml"')
+        result = self.run_query("get", "Main", "--part", "variables")
+        self.assertEqual(result["status"], "ambiguous")
+        self.assertEqual(result["coverage"]["opened"], 1)
+
+    def test_member_error_is_not_negative_evidence(self):
+        self.data["s/bad.oem"] = "<sysmac/>"
+        self.assertEqual(self.run_query("find", "Main")["status"], "ambiguous")
+        self.assertEqual(self.run_query("find", "Main", "--oem", "s/core.oem")["status"], "complete")
+        self.data["../bad.xml"] = "x"
+        self.assertEqual(self.run_query("members")["status"], "error")
+
+    def test_selected_oem_cannot_borrow_members_from_other_projects(self):
+        self.data["b/other.oem"] = self.data["s/core.oem"]
+        self.data[f"b/{uid(3)}.xml"] = self.data.pop(f"s/{uid(3)}.xml")
+        result = self.run_query("get", uid(3), "--oem", "s/core.oem")
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["coverage"]["opened"], 1)
+        result = self.run_query("get", uid(3), "--oem", "b/other.oem")
+        self.assertEqual(result["status"], "complete")
+
+    def test_missing_body_cannot_be_replaced_with_nested_pou(self):
+        self.data["s/core.oem"] = self.data["s/core.oem"].replace(
+            'type="PouBody" name="Missing"', 'type="FunctionBlock" name="Inner"')
+        self.assertEqual(self.run_query("get", "Other", "--part", "body")["status"], "partial")
+        self.assertEqual(self.run_query("text", "missing", "--scope", "Other")["status"], "partial")
+
+    def test_name_query_and_xml_field_boundaries(self):
+        result = self.run_query("find", "Main")
+        self.assertEqual([e["name"] for e in result["matches"]], ["Main"])
+        result = self.run_query("find", "Cycle")
+        self.assertEqual(result["status"], "ambiguous")
+        result = self.run_query("get", "Tasks", "--ext", "xml", "--field", "SequenceNumber")
+        self.assertEqual(len(result["matches"]), 1)
+
+    def test_conflicting_wrapped_reference(self):
+        self.data["s/core.oem"] = self.data["s/core.oem"].replace(
+            'type="Variables"/>', f'type="Variables"><Members><Member FilePath="{uid(4)}.xml"/></Members></Entity>')
+        result = self.run_query("get", "Main", "--part", "variables")
+        self.assertEqual(result["status"], "ambiguous")
+        self.assertEqual(result["coverage"]["opened"], 1)
+
+    def test_only_preview_is_clipped(self):
+        result = self.run_query("get", uid(4), "--chars", "20")
+        self.assertEqual(result["status"], "partial")
+        self.assertTrue(result["matches"][0]["data"]["truncated"])
+        result = self.run_query("get", uid(4), "--offset", "1")
+        self.assertEqual(result["matches"][0]["data"]["segment"], 2)
+        self.assertEqual(result["status"], "partial")

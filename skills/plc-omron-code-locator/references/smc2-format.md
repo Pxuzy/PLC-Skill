@@ -1,0 +1,111 @@
+# SMC2 字段定位与载荷判别
+
+先按 [工程结构](omron-smc2-structure.md) 核实对象、角色和成员，再按实际内容识别格式。以下路径是样本线索，`/` 表示层级，`@` 表示 XML 属性，`[]` 表示数组或下标。记录实际命名空间、重复项序号和完整路径。区分字段缺失、空值、禁用、未读与解析失败。
+
+可直接查阅 [编程](#编程)、[配置 XML](#配置-xml-路径)、[私有数据](#nrbf内层-zip-和私有数据) 和 [覆盖统计](#对账覆盖与回查)。
+
+## 识别格式
+
+| 线索 | 确认方法 |
+|---|---|
+| 以 `<` 开始的 XML 候选 | 识别 BOM 和编码声明。UTF-8 探测先去 BOM 再跳过前导空白，保留原字节供 XML 解析。按根元素、节名和实际字段分派。禁用 DTD、外部实体和外部资源。 |
+| `[SLWD version=...]` | 按行查组和声明，扩展名可以是 `.xml`。 |
+| `{` 开始的 JSON 候选 | 查实际对象和 `CLs`、`__type` 等字段，兼容单文档与连续多文档。 |
+| 二进制或未知 | 在原字节上查 NRBF 和 ZIP 特征。同名 `.xml`、`.dat` 独立判别。无法确认时保留成员、长度、偏移和状态。 |
+
+SLWD 和 JSON 优先严格按 `utf-8-sig` 解码。出现坏字节时记录偏移和受影响范围。只有另有编码依据才重新解码，替换字符预览须标注，不能当作保真原文。
+
+## 编程
+
+### ST、加密与库
+
+- 按顺序取全部 `StructuredTextModel/Text` 节点，记录节点序号、节点内行号和源成员。由 XML 解析器解码一次。`&#xD;` 对应 CR，保留换行，显示副本可统一 CRLF、CR 和 LF。`&amp;lt;` 解析一次得到字面 `&lt;`，再次反转义会改变源码。
+- 若无非空 `Text`，检查模型的 XML Schema 实例类型属性（常写作 `i:type`）是否指向字符串。核实模型文本是否为内层 XML，按相同安全和尺寸限制检查根元素。普通字符串需有源码证据才能作为 ST 返回。
+- 确认 `EncryptedFile` 后标 `encrypted`，只记对象、成员与必要的保护标记。禁止输出密文、解密或绕过保护。库占位标 `library_reference`，附可见引用路径。两类都不计入源码读取成功数。
+
+### SLWD 变量声明
+
+1. 保留版本头、`_EN=` 表名和作用域。资料另见 `/SLWD version=...` 写法，应结合实际行结构确认。缺头时另查空表证据，无法判断则报告未识别。`+GN=` 更新当前组，首个 TAB 后可能有 `GVT=` 等属性。
+2. 每条 `++D=` 后到首个真实 TAB 的内容是完整类型，如 `ARRAY[0..9] OF INT`。其后按 TAB 分列，每列只按首个 `=` 拆分。保留空字段、未知键和重复键。后续非 `+` 行附到当前记录，直至下一条声明或其他 `+` 段，未确认的续行保留原文。
+3. 查 `N` 名称、`G` 显式组、`Com` 注释、`AT` 地址、`IV` 初值、`RO` 只读、`Const` 常量及 `Ord/A/NTP` 等原始字段。组缺省时核实最近组，冲突时保留两者。`$t` 仅在搜索或显示副本中转换。初值只代表工程声明。
+4. 用作用域、变量表、组、名称和原始行区间消歧。按需导出序号、作用域、组、名称、类型、注释、地址及其他属性。
+
+### Ladder 与 MultipartLadder
+
+一个 Program 可有多个并列 `PouBody`，每个成员又可含多个 JSON 文档。逐体记录段号、原始字符区间和字段路径。跳过文档边界的空白和 BOM，用 `JSONDecoder.raw_decode` 从当前位置读取并推进到返回的末尾。禁止按行、`\n{` 或简单计数大括号切分。
+
+字符串中的转义换行、引号和花括号按 JSON 语法处理。原始字符串内未转义的换行会导致严格解码失败。恢复时可用识别字符串和反斜杠转义的括号配平扫描寻找下一处可信边界，再逐段严格验证。保留坏段、非预期类型、尾部残片的偏移和失败原因，无法重新同步时标明剩余未读范围。
+
+| 字段或 `CLs[].__type` | 提取与核对 |
+|---|---|
+| 段头 | `CMT` 是注释，单列命中。`LRI/RRI` 是母线线索，保存原值。 |
+| `LD` | 触点取 `Var`，核实 `Not` 取反标志。 |
+| `F`、`FB` | 取 `Name` 和实例 `Var`，遍历 `In[]`、`Out[]`。逐引脚查 `PF/PRM`、`Arg`、`Var`、`Type`、`Ix`。区分形参名与实际引用。 |
+| `ST` | 核实 `Var`、`S`、`RS` 和可能的 `Text`，区分线圈、赋值与置复位。此类型名不能单独证明有 ST 源码。 |
+| `IST` | `IST.TXT` 指该元素的 `TXT` 字段。内嵌 ST 按源码保留和搜索，记录节点内行号。仅凭 `IST` 标签无法判定具体逻辑。 |
+| `JMP` | 查目标 `Label`，另核对实际标签。 |
+| `HL`、段级 `VLs[]` | 保留水平线和垂直线各自的 `X/Y/Ix` 及原始顺序。 |
+
+- 拓扑核对时，按 `X` 列、`Y` 行放置元素，结合母线、引脚、横线和竖线端点逐条核实分支、汇合及输出。相邻坐标、同行、同列或处于末列都不足以判定连接。缺失坐标和未知指令须注明。未经 Sysmac Studio 或可靠基准核验，只报字段或候选图。
+- 按实际元素的 `__type` 计数。分别列段数、LD、ST 指令、IST 段与字符数、首段预览，`VLs` 条目另计。完整提取时保留 LD 列表、IST 正文和位置，大正文分批交付。用法搜索同时核查 `LD.Var`、`ST.Var`、实例与实参，不把注释命中计为引用。
+- 对 `Inline` 先核实其 `name` 中的 GUID 是否对应独立成员。否则沿 OEM 父级定位宿主 `PouBody`，仅查该 LadderBody，并标明统计来源。缺显式映射时，多个 Inline 共享的宿主只统计一次。宿主不明或无法解码时记录未覆盖。
+
+## 配置 XML 路径
+
+配置节常在 `data` 下。对存在的参数分别读取 `CurrentValue`、`IsEnabled`、`IsVisible`、`DefaultValue` 与 `Options/Option`。保留原枚举值，只按实际选项解析含义。缺当前值时不可用默认值替代。任务、PDO 等参数还需检查属性。
+
+### 类型、任务和运动
+
+| 目标 | 节点与字段 |
+|---|---|
+| `DataType` | 从 `data/DataType` 递归进入嵌套 `DataType`，逐级取 `@Name`、`@BaseType`、`@Comment`、`@OffsetType` 和扩展属性。保留外层容器、结构体成员路径、数组边界和元素类型。 |
+| `NexTask` 执行条件 | `data/GeneralSettingsData` 的 `@TaskExecutionCondition`、`@ExecutionPriority`、`@CycleTimeOverDetection`、`@TimeOutValue`、`@VariableAccessTimeRatio`，下查 `ExecutionConditionVariable/@VariableName`。周期与超时保留原值，单位需有依据。 |
+| 关联程序 | `data/Programs/AssociatedProgramData` 的 `@ProgramName`、`@InstanceName`、`@StartupSetting`、`@SequenceNumber`。对照 `NexAssociatedProgram` 和同设备的 `Program` 身份。 |
+| 刷新单元、任务接口 | `data/RefreshUnitIds` 中的 `RefreshUnitId` 或实际子值逐条回查目标 ID。另查 `data/TaskInterfaceVariables` 与 `@version`。 |
+| `AxisSettingEntity` | 轴号查 `data/NexAxisGeneralSetting/NexAxisAxisNumber/CurrentValue`。单位、齿轮比、软限位和原点参数，按该轴 XML 的实际节名与字段逐项取值。 |
+| 多语言事件 | `data/MultiLanguage/Language/ImportanceType` 的 `@Code`、`@Importance`，保留对应语言和事件层级。 |
+
+任务内仅按有效的数值 `SequenceNumber` 报告配置顺序。缺失、重复或无效的序号单列。跨任务不能拼成全局次序，OEM 排列、调试列表和启动设置都不足以证明实际执行。
+
+查轴别名时，在该控制器的全局 SLWD 中核对 `AT=MC://_MC_AX[n]` 与实际轴号，再查 `N` 对应的用法。不能用列表下标、轴名中的数字或设备名称推断从站归属。
+
+### 控制器、通信和服务
+
+| 目标 | 节点与字段 |
+|---|---|
+| 设备标识与版本 | Device XML 的 `data/ControllerId`、`data/Category`、`data/Family`、`data/ModelName`、`data/MajorVersion` 及实际包版本字段。 |
+| 工程连接 | `.CommunicationSetting` 的 `data/StartupMode`、`data/CommsType`、`data/CommsRemortIPAddress`。保留原拼写。 |
+| 内置 EtherNet/IP | `data/NexCpuEipTcpIp/NexCpuEipTcpIpIPAddressSettingPort1/CurrentValue`，其他端口按实际节点查。区分连接目标和控制器端口配置。 |
+| 操作与内存设置 | 操作设置检查 `NexControllerSetupActionSetting` 对应 XML 的实际子节。内存设置查 `data/NexCpuCjMemorySetting/NexCpuCjMemorySettingTable` 的各项。 |
+| EtherNet/IP 连接 | `EipConnectionSetting` 载荷内查 `OriginatorSetting` 和相应 `Address` 字段，核实连接方向及实际父路径。 |
+| OPC UA 服务 | `data/Opcua.Section.ServerSetting/Opcua.Field.AutoStartup/CurrentValue`。另按实际字段查 `EndPoint`。字段名内的点是字面字符。 |
+| DB 服务 | `data/Db.Section.ServiceSetting/Db.Field.AutoStartup/CurrentValue`，区分服务启动设置和单独的连接配置。 |
+
+只返回查询所需的配置字段。地址与端点按需脱敏，排除凭据、证书正文、密钥和完整连接串。离线配置不能证明在线状态。
+
+### 机架、EtherCAT、PDO 与 I/O
+
+| 目标 | 根或相对路径、属性 |
+|---|---|
+| CPU/扩展机架 | XML 中核实 `CpuRack/@NetworkId`。X 总线 `.model` 查 `LeftSideBusMaster/Type`、`LeftSideBusMaster/Id`、`LeftSideBusMaster/DeviceName` 与关联网络。 |
+| NX 总线 | 主站 XML 查 `CpuRackNXBusMaster/CpuRackNXBusMaster/@VenderID`，端子 `.element` 查 `NXBusSlaveTerminal/@IONetworkID`。 |
+| EtherCAT 网络与站 | `NexEcatConfiguration` 相关 XML 或 NRBF 数据记录中查 `DeviceName`、`Profile`、`GUID`、`Discription`，保留原键名及层级。 |
+| MDP 模块与端子 | 在 `.dat` 或 `.xml` 中识别 `MdpModule` 或 `MdpSlaveTerminal`。模块查 `@ModelType`、`@EcatNetworkId`、`@ProfileId`、`@IONodeId`、`@DeviceName`、`@SlotIdentifyString`。 |
+| PDO 映射 | `MdpModule/PdoMapping` 查 `@Index`、`@BitLength`。相对路径 `PdoMapping/PdoEntry` 查 `@IOPortID`、`@Index`、`@SubIndex`、`@BitOffset`。保留父映射和条目各自的索引与原始进制。 |
+
+按同设备范围核对网络、节点、端口的显式 ID，分别记录各端字段。变量 `AT`、`IOMap`、PDO 条目和轴关联需要逐段证据。缺少连接字段时返回已证实的对应关系和断点，不以同名、槽位顺序或相同位偏移拼接整个拓扑。
+
+## NRBF、内层 ZIP 和私有数据
+
+1. `.dat` 先识别 XML。NRBF 常见前缀是 **9 字节** `00 01 00 00 00 FF FF FF FF`。用 `raw.startswith(b'\x00\x01\x00\x00\x00\xff\xff\xff\xff')` 检查原字节，8 字节切片会漏判。前缀仅用于筛选，须验证记录结构。
+2. 仅使用已核实、限资源且只读的纯数据记录解析器。限制记录数、长度、引用遍历、递归深度和输出量。禁止调用 BinaryFormatter、实例化归档指定的类、执行回调、运行工程内文件或联网下载。缺安全解析器记 `unsupported`，失败保留原因及未解码范围。
+3. 按实际类名或 `__class__` 区分网络配置、从站代理、非易失参数和配置代理。只返回目标键路径或有限层级的字段名。降级时只摘取必要且脱敏的类名等可打印片段，标注偏移和“非结构化线索”，禁止整树转储。
+4. 确认为 .NET `System.Guid` 的 16 字节混合小端值才用 `uuid.UUID(bytes_le=raw)`。分字段时将 `_a` 按 32 位、`_b` 和 `_c` 按 16 位小端还原，`_d` 到 `_k` 保留八字节顺序。已是规范 GUID 文本时无需再换序。
+5. `PK` 只提示 ZIP 候选。验证目录与成员路径，限制嵌套层数、成员数、压缩比、单项与累计解压量。不解压落盘。内层按需验证 XML、JSON 或文本，未识别的私有流标 `private`。对 `StorageData/SysmacStudio.stsdb4` 仅查元数据和有界头部特征。
+
+## 对账、覆盖与回查
+
+- 声明对账按作用域比较 SLWD 与 ST、IST 有效词元。排除注释和字符串，区分成员访问、命名实参、隐式引脚和库调用。只有核实系统身份后才排除 `ENO`、`LOWER_BOUND`、`UPPER_BOUND`、`Clear` 等。列出变量名、类型、引用数、使用状态和备注。用法未覆盖时不能判断未使用。
+- 批量按请求筛选 OEM 对象。按需导出 CSV，列出名称、类型、subtype、GUID、成员路径、字节数、来源、状态和失败原因。记录 XML 路径、JSON 段及字段、文本行或字节偏移。预览可限每段或每表 40 项、单成员 3000 字符，注明截断和续查位置。
+- 分开统计 ZIP 成员、实体、关联到载荷的唯一实体、打开成员与成功解码成员。查 `.dat` 时另列范围内总数、XML、NRBF 候选及解码成功、失败和未检查数。抽取少量命中回查身份、位置与字段。混合成功与缺口报 `partial`，仅在已声明的检索范围内使用 `not_found`。
+- 资料中同一份样本记录了 999 个成员、2118 个 Entity、202 个程序体、71 张变量表、589 个 `.xml` 和 115 个 `.dat`（55 份 XML、60 份 NRBF）。另有 1559 个梯形图段、386 个 IST 和 747 条竖线的统计。仅可在确认同一原件和计数口径时作复测参照。成员匹配数不能直接换算为去重实体数或解码成功数。

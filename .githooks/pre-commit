@@ -3,10 +3,12 @@ set -eu
 cd "$(git rev-parse --show-toplevel)"
 . .githooks/python.sh
 "$PY" -X utf8 -B scripts/git_privacy_gate.py staged
-"$PY" -X utf8 -B scripts/validate_skill.py . --strict
-"$PY" -X utf8 -B scripts/validate_template_index.py
-"$PY" -X utf8 -B scripts/validate_template_format.py .
+explainer=skills/plc-code-explainer
+"$PY" -X utf8 -B "$explainer/scripts/validate_skill.py" "$explainer" --runtime --strict
+"$PY" -X utf8 -B "$explainer/scripts/validate_skill.py" skills/plc-omron-code-locator --runtime
+"$PY" -X utf8 -B "$explainer/scripts/validate_template_index.py" "$explainer/references/template-index.md"
+"$PY" -X utf8 -B "$explainer/scripts/validate_template_format.py" "$explainer"
 git diff --cached --check
 if [ "${SKILL_PRECOMMIT_FULL:-0}" = '1' ]; then
-    "$PY" -X utf8 -B evals/run.py
+    "$PY" -X utf8 -B -m unittest discover -s tests
 fi

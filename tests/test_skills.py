@@ -1,0 +1,84 @@
+"""Run with python -B -m unittest discover -s tests from the repository root."""
+
+import io
+import sys
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+from zipfile import ZipFile
+
+from tools import package_skills
+
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "skills" / "plc-code-explainer" / "scripts"))
+
+from make_manifest import ManifestError, make_manifest
+from survey_program import scan
+from validate_handbook import main as validate_handbook
+
+
+class StandalonePackages(unittest.TestCase):
+    def test_each_archive_contains_only_its_own_skill(self):
+        with TemporaryDirectory() as temp, patch.object(package_skills, "DIST", Path(temp)):
+            for name in ("plc-code-explainer", "plc-omron-code-locator"):
+                skill = ROOT / "skills" / name
+                with redirect_stdout(io.StringIO()):
+                    package_skills.package(skill)
+                with ZipFile(Path(temp) / f"{name}.zip") as archive:
+                    paths = archive.namelist()
+                    self.assertEqual([p for p in paths if p.endswith("/SKILL.md")], [f"{name}/SKILL.md"])
+                    for path in paths:
+                        self.assertTrue(path.startswith(f"{name}/"))
+                        self.assertFalse(set(Path(path).parts) & {".ai", "__pycache__", ".git"})
+                        self.assertEqual(archive.read(path), (ROOT / "skills" / path).read_bytes())
+
+
+class SourceUnits(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.source = Path(temp.name) / "export.st"
+
+    def test_plain_st_units_keep_source_ranges(self):
+        self.source.write_text(
+            "PROGRAM Record\n(*\nPROGRAM Comment\n*)\na := 1;\nEND_PROGRAM\n\n"
+            "FUNCTION_BLOCK Display\nb := a;\nEND_FUNCTION_BLOCK\n"
+            "FUNCTION Read : INT\nRead := b;\nEND_FUNCTION\n", encoding="utf-8")
+        original = self.source.read_bytes()
+        for pattern in ("auto", "pou"):
+            units = make_manifest(self.source, pattern)["units"]
+            self.assertEqual([(u["id"], u["start"], u["end"]) for u in units],
+                             [("Record", 1, 6), ("Display", 8, 10), ("Read", 11, 13)])
+        self.assertEqual(set(scan(self.source, "auto", 5)["pous"]), {"Record", "Display", "Read"})
+        self.assertEqual(self.source.read_bytes(), original)
+
+    def test_export_headers_take_precedence(self):
+        self.source.write_text("[A]\nPROGRAM A\nEND_PROGRAM\n[B]\nPROGRAM B\nEND_PROGRAM\n", encoding="utf-8")
+        units = make_manifest(self.source, "auto")["units"]
+        self.assertEqual([(u["id"], u["start"]) for u in units], [("A", 1), ("B", 4)])
+
+    def test_duplicate_names_remain_ambiguous(self):
+        self.source.write_text("PROGRAM X\nEND_PROGRAM\n" * 2, encoding="utf-8")
+        with self.assertRaisesRegex(ManifestError, "单元 id 重复"):
+            make_manifest(self.source, "pou")
+
+
+class HandbookAnchors(unittest.TestCase):
+    def test_chapter_before_emoji_with_both_line_endings(self):
+        example = ROOT / "skills/plc-code-explainer/references/example-block-handbook.md"
+        text = example.read_text(encoding="utf-8").replace(
+            "## 一、整体功能与关键变量", '<a id="ch1"></a>\n\n## 一、工程与边界')
+        with TemporaryDirectory() as temp:
+            doc = Path(temp) / "check.md"
+            for ending in ("\n", "\r\n"):
+                doc.write_bytes(text.replace("\n", ending).encode())
+                with redirect_stdout(io.StringIO()) as log:
+                    code = validate_handbook([str(doc)])
+                self.assertEqual(code, 0, log.getvalue())
+            doc.write_bytes(text.replace('id="ch1"', 'id="unknown"').encode())
+            with redirect_stdout(io.StringIO()) as log:
+                self.assertEqual(validate_handbook([str(doc)]), 1)
+            self.assertIn("章节标题缺少匹配锚点", log.getvalue())
