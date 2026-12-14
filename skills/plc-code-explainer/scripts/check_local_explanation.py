@@ -134,7 +134,7 @@ def check_text(raw: str, source: str, allow_ai_tails: bool = True,
     extracted, source_errors = original_source(raw)
     errors.extend(source_errors)
     if allow_ai_tails and extracted != source:
-        # Compare against each exact source line, never split on an author's
+        # Compare against each exact source line, never split on a pre-existing
         # existing marker or on // inside a string. Only an appended tail is legal.
         actual = extracted.splitlines(keepends=True)
         expected = source.splitlines(keepends=True)

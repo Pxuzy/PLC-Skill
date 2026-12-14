@@ -15,7 +15,7 @@ python -B -X utf8 scripts/smc2_query.py "demo.smc2" get "TaskA" --ext xml --fiel
 python -B -X utf8 scripts/smc2_query.py "demo.smc2" dat "abcd1234" --field PdoEntry
 ```
 
-以上对象、路径和编号仅作语法示例。只执行回答当前问题需要的查询。输入也可为已获用户许可的解包目录，注明未核对原 ZIP。
+以上对象、路径和编号仅作语法示例。只执行回答当前问题需要的查询。输入也可为已获用户许可的解包目录，注明未核对原 ZIP。结果中的 `query.archive` 只标识输入为文件或目录，`location` 和 `coverage.opened_paths` 使用工程内部坐标。查询内容及命中原文仍可能包含私有信息，分享前须复核。
 
 ## 查成员和对象
 

@@ -1,12 +1,6 @@
 ---
 name: plc-omron-code-locator
 description: 在欧姆龙 Omron Sysmac Studio SMC2 工程中定位程序、变量、梯形图、任务和配置时使用。
-license: MIT
-metadata:
-  author: Pxuzy (Pxuzy), Hermes Agent
-  version: "0.3.0"
-  hermes:
-    tags: [plc, omron, smc2, code-location, project-query]
 ---
 
 # 欧姆龙 SMC2 工程定位
@@ -21,7 +15,7 @@ metadata:
 
 ## 选择读取范围
 
-首选随包的 [查询脚本](scripts/smc2_query.py)。使用 Python 3.9+ 标准库，在技能目录运行，工程路径用实际绝对路径。查询示例的名称和编号均为占位示例。
+首选随包的 [查询脚本](scripts/smc2_query.py)。使用 Python 3.9+ 标准库。以下命令在技能目录运行，将示例工程和对象名替换为本次查询的输入。
 
 ```sh
 python -B -X utf8 scripts/smc2_query.py "sample.smc2" find "Main"
@@ -54,9 +48,9 @@ python -B -X utf8 scripts/smc2_query.py "sample.smc2" text "xReady" "xDone" --sc
 
 保留 `query`（目标与范围）、`matches`（候选、原文或字段）、`identity`（对象身份）、`location`（对象路径、成员、行号或结构路径）、`status`、`evidence`（实读依据）、`coverage`（检查与缺口）。多个目标分别报告。无法核对的字段标未知。
 
+定位证据使用工程内部的对象路径和成员名。省略本机目录、账户和与查询无关的工程信息。分享结果前复查源码、注释及配置中的敏感字段，标明遮蔽范围。
+
 - `complete` 只覆盖已声明的请求范围。若 `coverage.truncated` 为真，按页取完或说明未交付部分。下载或导出完整源码前按原始成员复核。
 - `ambiguous` 给候选，`not_found` 只表示已检查范围内无匹配。遇到缺件、坏段或预算限制时给出 `partial` 或 `error` 和具体原因。
 - `empty` 表示已确认的空载荷。未配置、库引用、加密、私有载荷、缺少解析能力分别用 `not_configured`、`library_reference`、`encrypted`、`private`、`unsupported`。未读到正文不能推断它不存在。
 - NRBF 目前只提供签名、偏移与元数据。内层 ZIP 和私有流须单独核实，不能声称所有配置都已解码。
-
-只有用户明确要求对照评测时才读 [A/B 测试方法](references/test-prompts.md)，日常查询直接回答当前问题。

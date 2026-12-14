@@ -7,12 +7,11 @@
 | [plc-code-explainer](skills/plc-code-explainer/SKILL.md) | 多品牌可读源码、导出和梯形图，讲解执行条件、读写关系和扫描周期，生成学习手册 | 这段 ST 中条件变假后，为什么输出仍保持上次的值？ |
 | [plc-omron-code-locator](skills/plc-omron-code-locator/SKILL.md) | 欧姆龙 Sysmac Studio SMC2 工程，定位对象、声明、正文和配置，给出证据位置与覆盖范围 | 在这个 SMC2 中找到 FB_Count，只返回声明和原始正文。 |
 
-## 本地安装
+## 安装
 
-将 `skills/` 中所需的整个技能文件夹复制到宿主的技能目录，或在那里解压对应的 ZIP。确认目录结构为 `<技能目录>/<技能名>/SKILL.md`。更新已有版本前先备份旧目录，避免同时启用同一技能的新旧入口。
+将 `skills/` 中所需的整个技能文件夹复制到所用工具的技能目录，或在那里解压对应的 ZIP。确认目录结构为 `<技能目录>/<技能名>/SKILL.md`。更新前先备份旧目录，避免同时启用同一技能的新旧入口。
 
-- Hermes 使用 `$HERMES_HOME/skills/`。可用 `hermes skills list --enabled-only` 核对。
-- Codex 项目级技能放在目标项目的 `.agents/skills/`。技能名称与目录名称保持一致。
+- 两个入口均只声明 `name` 和 `description`，独立保留 MIT 许可。无需配置特定模型、账号或安装路径。
 - 讲解技能的脚本使用 Python 3.9+。严格 Markdown 校验还需安装 [渲染依赖](skills/plc-code-explainer/scripts/requirements-markdown.txt)。
 - 定位技能自带离线查询脚本，使用 Python 3.9+ 标准库。两个技能都只读用户的原始材料。
 
@@ -42,7 +41,7 @@ python -B skills/plc-code-explainer/scripts/validate_template_format.py skills/p
 python -B tools/package_skills.py
 ```
 
-两个包各自只包含一个技能目录。定位技能的查询验收方法见 [测试提示](skills/plc-omron-code-locator/references/test-prompts.md)。用授权的脱敏工程复查成员位置、原文、同名候选和未读取范围。
+每个 ZIP 只包含一个技能目录。仓库维护文档、评测、测试工程和本地配置均留在包外。定位技能的查询验收方法见 [对照测试](docs/maintenance/locator-evaluation.md)。用合成或经授权的脱敏工程复查成员位置、原文、同名候选和未读取范围。
 
 ## 分支维护
 

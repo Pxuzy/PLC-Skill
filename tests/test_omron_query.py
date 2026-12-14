@@ -71,6 +71,19 @@ class QueryTests(unittest.TestCase):
         self.assertTrue({"query", "matches", "identity", "location", "status", "coverage", "evidence"} <= result.keys())
         return result
 
+    def test_host_paths_stay_out_of_results_and_file_errors(self):
+        result = self.run_query("find", "Main")
+        self.assertEqual(result["query"]["archive"], "file")
+        self.assertNotIn(self.archive.name, json.dumps(result, ensure_ascii=False))
+        self.assertEqual(result["location"], "s/core.oem")
+        for path, expected in ((self.archive.parent, "directory"), (self.archive.parent / "missing.smc2", None)):
+            run = subprocess.run([sys.executable, "-B", str(SCRIPT), str(path), "members"],
+                                 capture_output=True, encoding="utf8")
+            result = json.loads(run.stdout)
+            self.assertNotIn(self.archive.parent.name, run.stdout + run.stderr)
+            self.assertEqual(result["query"]["archive"], expected)
+            self.assertEqual(result["status"], "complete" if expected else "error")
+
     def test_minimal_reads_and_ambiguity(self):
         self.assertEqual(self.run_query("members", ".dat")["coverage"]["opened"], 0)
         self.assertEqual(self.run_query("list")["coverage"]["opened"], 1)

@@ -2,7 +2,7 @@
 """Check every PLC teaching fence for comment coverage and known low-value forms.
 
 This is a lexical gate, not an IEC compiler or a semantic judge. A final claim
-also requires an author review bound to the current document and each block.
+also requires a review bound to the current document and each block.
 """
 
 from __future__ import annotations
@@ -161,7 +161,7 @@ def ai_annotation(comment: str) -> tuple[str, str]:
     Returns ``(state, payload)`` where state is ``ok``, ``format`` or
     ``missing``. The payload runs from the canonical marker to the next
     ``//`` fragment (with any surrounding whitespace), so a later fragment cannot lend substance to a
-    low-value note. This does not prove the marker follows the author tail.
+    low-value note. This does not prove the marker follows the original comment.
     """
     canonical = AI_MARKER.search(comment)
     if canonical:
@@ -291,14 +291,14 @@ def check_text(raw: str, require_units: bool = True) -> dict:
 def check_condition_ai(raw: str) -> list[str]:
     """Check IF/ELSIF/ELSE and multiline condition lines in ST/SCL fences.
 
-    Explicit mode for newly annotated output; legacy author comments remain
+    Explicit mode for newly annotated output; original comments remain
     accepted by check_text. Marker variants are reported as format errors
     rather than missing notes. CASE ``ELSE`` is not an IF condition, pure
     ``)``/``;`` closure lines need no note, and low-value notes are judged on
     the AI segment only. Alias fences (plc/iec/fb) are checked when their
     content shows ST structure; ambiguous content is reported, never skipped.
     This checks marker presence and known empty prose only; it cannot prove
-    the marker follows the author tail or that the condition reading is right.
+    the marker follows the original comment or that the condition reading is right.
     """
     errors = []
     for block in fences(raw):
@@ -450,7 +450,7 @@ def check_review(raw: str, blocks: list[dict], path: Path | None, required: bool
         if not isinstance(review, dict) or review.get("document_sha256") != (document_sha256 or digest(raw)):
             return ["语义审查文档摘要不符或格式错误，请重新审查当前稿"]
         if not isinstance(review.get("reviewer"), str) or not review["reviewer"].strip():
-            errors.append("语义审查缺少作者/审查者")
+            errors.append("语义审查缺少审查角色，无需填写姓名或账号")
         entries = review.get("blocks")
         if not isinstance(entries, list) or any(not isinstance(entry, dict) for entry in entries):
             return errors + ["语义审查 blocks 必须是记录列表"]
@@ -486,7 +486,7 @@ def check_review(raw: str, blocks: list[dict], path: Path | None, required: bool
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("documents", type=Path, nargs="+")
-    ap.add_argument("--comment-review", type=Path, help="作者逐块语义审查 JSON；只用于单份文档")
+    ap.add_argument("--comment-review", type=Path, help="逐块语义审查 JSON；只用于单份文档")
     ap.add_argument("--final", action="store_true", help="要求全部块语义审查完成且没有未解决问题")
     ap.add_argument("--require-every-line", action="store_true", help="兼容旧调用：默认已是逐行注释，本开关不改变结论")
     ap.add_argument("--original-source", action="store_true", help="仅当用户当次明确要求原样源码或归档时使用；不要求新增注释")
@@ -531,7 +531,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(coverage_summary(block))
             for error in report["errors"]:
                 print(f"ERROR {error}")
-            print("语义审查：" + ("作者记录已核验（非机器语义证明）" if report.get("semantic_review") == "recorded" else "待逐块审查；确定性通过不代表注释质量全部合格"))
+            print("语义审查：" + ("审查记录已核验（非机器语义证明）" if report.get("semantic_review") == "recorded" else "待逐块审查；确定性通过不代表注释质量全部合格"))
     return int(any(report["errors"] for report in reports))
 
 

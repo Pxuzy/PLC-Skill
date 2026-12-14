@@ -58,6 +58,11 @@ def error_status(exc):
     return prefix if prefix in {"encrypted", "unsupported", "ambiguous"} else "error"
 
 
+def error_reason(exc):
+    # OS error strings can include the full path of the project or its parent.
+    return f"工程文件访问失败 ({type(exc).__name__})" if isinstance(exc, OSError) else str(exc)
+
+
 def search_rows(fmt, rows, terms):
     for row in rows:
         if fmt == "slwd":
@@ -123,7 +128,7 @@ class Query:
         self.children = defaultdict(list)
         self.files = defaultdict(list)
         self.cov = {"opened": 0, "total_matches": 0, "skipped": [], "offset": a.offset}
-        self.out = {"query": {**vars(a), "archive": str(a.archive)}, "status": "not_found",
+        self.out = {"query": {**vars(a), "archive": None}, "status": "not_found",
                     "identity": None, "location": None, "matches": [], "evidence": [],
                     "coverage": self.cov}
         self.issues = Counter()
@@ -224,7 +229,7 @@ class Query:
         try:
             raw = self.project.read(name)
         except (ValueError, OSError) as exc:
-            self.issue(error_status(exc), str(exc), entity, name)
+            self.issue(error_status(exc), error_reason(exc), entity, name)
             return
         fmt, rows, warnings = parse_payload(raw, kind)
         stats = {"member": name, "format": fmt, "size": len(raw), "sha256": sha256(raw).hexdigest(),
@@ -386,9 +391,10 @@ class Query:
     def run(self):
         try:
             with Project(self.args.archive) as self.project:
+                self.out["query"]["archive"] = "directory" if self.project.is_directory else "file"
                 self.execute()
         except (OSError, ValueError, RecursionError) as exc:
-            self.issue(error_status(exc), str(exc))
+            self.issue(error_status(exc), error_reason(exc))
         if hasattr(self, "project"):
             reads = self.project.read_bytes
             self.cov.update(opened=len(reads), read_bytes=sum(reads.values()),

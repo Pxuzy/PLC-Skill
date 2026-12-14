@@ -20,9 +20,9 @@ MAX_ENTITIES = 50_000
 def _checked_stat(path):
     info = path.lstat()
     if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-        raise ValueError(f"拒绝链接或重解析点 {path}")
+        raise ValueError("拒绝链接或重解析点")
     if not stat.S_ISDIR(info.st_mode) and (not stat.S_ISREG(info.st_mode) or info.st_nlink > 1):
-        raise ValueError(f"拒绝特殊文件或硬链接 {path}")
+        raise ValueError("拒绝特殊文件或硬链接")
     return info
 
 
@@ -87,7 +87,8 @@ class Project:
         self.oem, self.entities, self.nodes = None, [], []
         self._files, self._cache = {}, {}
         info = _checked_stat(self.path)
-        if stat.S_ISDIR(info.st_mode):
+        self.is_directory = stat.S_ISDIR(info.st_mode)
+        if self.is_directory:
             self._index(self._directory_entries())
         else:
             if info.st_size > MAX_TOTAL_BYTES:
@@ -219,5 +220,5 @@ class Project:
         try:
             self.entities, self.nodes = _entities(safe_xml(self.read(preferred)))
         except OSError as exc:
-            raise ValueError(f"无法读取 OEM {preferred} {exc}") from exc
+            raise ValueError(f"无法读取 OEM {preferred} ({type(exc).__name__})") from exc
         self.oem = preferred

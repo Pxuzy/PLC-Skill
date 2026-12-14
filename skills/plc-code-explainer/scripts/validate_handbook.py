@@ -530,7 +530,7 @@ def main(argv: list[str] | None = None) -> int:
     for block in comment_report["blocks"]:
         print(coverage_summary(block))
     if code_blocks:
-        print("语义审查：" + ("已核验作者逐块记录（非机器语义证明）" if args.comment_review and not errors else "待完成或有错误；不得称注释质量全部合格"))
+        print("语义审查：" + ("已核验逐块审查记录（非机器语义证明）" if args.comment_review and not errors else "待完成或有错误；不得称注释质量全部合格"))
     for warning in warnings:
         print(f"WARN {warning}")
     for error in errors:

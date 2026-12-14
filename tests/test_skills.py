@@ -30,10 +30,42 @@ class StandalonePackages(unittest.TestCase):
                 with ZipFile(Path(temp) / f"{name}.zip") as archive:
                     paths = archive.namelist()
                     self.assertEqual([p for p in paths if p.endswith("/SKILL.md")], [f"{name}/SKILL.md"])
+                    self.assertIn(f"{name}/LICENSE", paths)
+                    self.assertEqual(archive.comment, b"")
                     for path in paths:
+                        entry = archive.getinfo(path)
+                        self.assertEqual(entry.date_time, (1980, 1, 1, 0, 0, 0))
+                        self.assertFalse(entry.extra or entry.comment)
                         self.assertTrue(path.startswith(f"{name}/"))
                         self.assertFalse(set(Path(path).parts) & {".ai", "__pycache__", ".git"})
                         self.assertEqual(archive.read(path), (ROOT / "skills" / path).read_bytes())
+
+    def test_rejects_extra_metadata_and_local_material_before_replacing_zip(self):
+        with TemporaryDirectory() as temp, patch.object(package_skills, "DIST", Path(temp)):
+            skill = Path(temp) / "demo"
+            (skill / "references").mkdir(parents=True)
+            header = "---\nname: demo\ndescription: Example\n---\n"
+            (skill / "SKILL.md").write_text(header, encoding="utf-8")
+            (skill / "LICENSE").write_text("Example", encoding="utf-8")
+            target = Path(temp) / "demo.zip"
+            target.write_bytes(b"original")
+            with patch.object(package_skills, "SKILLS", Path(temp)):
+                for filename, content in (
+                    ("SKILL.md", header[:-4] + "metadata:\n  author: Example\n---\n"),
+                    ("references/notes.md", "Q:" + "/workspace/sample.smc2"),
+                    ("references/notes.md", "person" + "@example.invalid"),
+                    ("references/notes.md", "api_key" + "=demo_value"),
+                    ("agents/settings.yaml", "enabled: true"),
+                ):
+                    with self.subTest(filename=filename):
+                        path = skill / filename
+                        path.parent.mkdir(exist_ok=True)
+                        path.write_text(content, encoding="utf-8")
+                        with self.assertRaises(ValueError):
+                            package_skills.package(skill)
+                        self.assertEqual(target.read_bytes(), b"original")
+                        path.unlink()
+                        (skill / "SKILL.md").write_text(header, encoding="utf-8")
 
 
 class SourceUnits(unittest.TestCase):
