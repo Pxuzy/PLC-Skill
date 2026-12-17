@@ -65,6 +65,7 @@ class QueryTests(unittest.TestCase):
         run = subprocess.run([sys.executable, "-B", str(SCRIPT), str(self.archive), *args],
                              cwd=self.archive.parent, capture_output=True, encoding="utf8")
         self.assertIn(run.returncode, (0, 2), run.stderr)
+        self.assertTrue(run.stdout.strip(), run.stderr)
         self.assertEqual(before, hashlib.sha256(self.archive.read_bytes()).digest())
         self.assertEqual(list(self.archive.parent.iterdir()), [self.archive])
         result = json.loads(run.stdout)
@@ -94,6 +95,70 @@ class QueryTests(unittest.TestCase):
             result = self.run_query("get", key)
             self.assertEqual(result["status"], "ambiguous")
             self.assertEqual(result["coverage"]["opened"], 1)
+            self.assertGreater(len(result["matches"]), 1)
+            for candidate in result["matches"]:
+                self.assertEqual(candidate["identity"]["id"], candidate["id"])
+
+    def test_type_enumeration_and_counts_use_only_the_index(self):
+        programs = self.run_query("find", "--type", "Program")
+        self.assertEqual([r["name"] for r in programs["matches"]], ["Main", "Other"])
+        filters = ("--scope", "Main", "--type", "PouBody")
+        counts = self.run_query("list", *filters)
+        self.assertEqual(counts["evidence"][0]["types"], {"PouBody": 2})
+        self.assertEqual(counts["matches"], [])
+        bodies = self.run_query("find", *filters)
+        self.assertEqual(bodies["status"], "complete")
+        self.assertEqual([r["name"] for r in bodies["matches"]], ["Cycle", "Cycle"])
+        self.assertEqual([r["id"] for r in bodies["matches"]], [uid(3), uid(4)])
+        for result in (programs, counts, bodies):
+            self.assertEqual(result["coverage"]["opened_paths"], ["s/core.oem"])
+        first = self.run_query("find", *filters, "--limit", "1")
+        self.assertEqual(first["status"], "partial")
+        self.assertEqual(first["coverage"]["total_matches"], 2)
+        second = self.run_query("find", *filters, "--limit", "1", "--offset", str(first["coverage"]["next_offset"]))
+        self.assertEqual(first["matches"] + second["matches"], bodies["matches"])
+        self.assertIsNone(second["coverage"]["next_offset"])
+
+    def test_missing_scope_is_not_a_successful_empty_count(self):
+        missing = self.run_query("list", "--scope", "MissingScope")
+        self.assertEqual(missing["status"], "not_found")
+        self.assertEqual(missing["evidence"], [])
+        empty = self.run_query("list", "--scope", "Main", "--type", "NexTask")
+        self.assertEqual(empty["status"], "complete")
+        self.assertEqual(empty["evidence"][0]["types"], {})
+        self.assertEqual(self.run_query("find", "--scope", "Main", "--type", "NexTask")["status"], "not_found")
+
+    def test_whole_word_in_declarations(self):
+        self.data[f"s/{uid(2)}.xml"] = "[SLWD version=1.0]\n+GN=VAR\n" + "\n".join(
+            f"++D=UINT\tN={name}" for name in ("UINT1", "uint11", "uint1_2", "xuint1", "_uint1"))
+        args = ("var", "uint1", "--scope", "Main")
+        self.assertEqual(len(self.run_query(*args)["matches"]), 5)
+        result = self.run_query(*args, "--whole-word")
+        self.assertEqual([r["data"]["N"] for r in result["matches"]], ["UINT1"])
+        self.assertIn("N", result["matches"][0]["data"]["matched_fields"])
+
+    def test_whole_word_in_st_and_ladder_uses_literal_terms(self):
+        self.data[f"s/{uid(3)}.xml"] = (
+            "<StructuredTextModel><Text>uint11 := uint1_2;\n"
+            "x := rack.UINT1[0];\ny := rackXuint10;\n// uint1</Text></StructuredTextModel>")
+        self.data[f"s/{uid(4)}.xml"] = '{"CLs":[{"__type":"LD","Var":"uint12"},{"__type":"OUT","Var":"xDone"}]}'
+        args = ("--scope", "Main")
+        self.assertEqual(len(self.run_query("text", "uint1", *args)["matches"]), 5)
+        words = self.run_query("text", "uint1", "XDONE", *args, "--whole-word")
+        self.assertCountEqual([r["data"]["text"] for r in words["matches"]],
+                              ["x := rack.UINT1[0];", "// uint1", "xDone"])
+        literal = self.run_query("text", "rack.uint1[0]", *args, "--whole-word")
+        self.assertEqual([r["data"]["text"] for r in literal["matches"]], ["x := rack.UINT1[0];"])
+
+    def test_invalid_query_options_fail_before_opening_project(self):
+        for args in (("var", "--scope", "Main"), ("text", "--all"), ("find",),
+                     ("find", "--type", " "), ("find", "Main", "--whole-word"), ("list", "--whole-word")):
+            with self.subTest(args=args):
+                run = subprocess.run([sys.executable, "-B", str(SCRIPT), str(self.archive), *args],
+                                     capture_output=True)
+                self.assertEqual(run.returncode, 2)
+                self.assertFalse(run.stdout)
+                self.assertTrue(run.stderr)
 
     def test_roles_scope_and_escaping(self):
         result = self.run_query("get", "Main", "--part", "body")
@@ -166,6 +231,7 @@ class QueryTests(unittest.TestCase):
     def test_name_query_and_xml_field_boundaries(self):
         result = self.run_query("find", "Main")
         self.assertEqual([e["name"] for e in result["matches"]], ["Main"])
+        self.assertEqual(result["matches"][0]["identity"], self.run_query("get", "Main", "--part", "body")["identity"])
         result = self.run_query("find", "Cycle")
         self.assertEqual(result["status"], "ambiguous")
         result = self.run_query("get", "Tasks", "--ext", "xml", "--field", "SequenceNumber")

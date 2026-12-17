@@ -63,18 +63,23 @@ def error_reason(exc):
     return f"工程文件访问失败 ({type(exc).__name__})" if isinstance(exc, OSError) else str(exc)
 
 
-def search_rows(fmt, rows, terms):
+def search_rows(fmt, rows, terms, word_patterns=None):
+    def matching_terms(value):
+        normalized = value.casefold()
+        if word_patterns:
+            return (term for term in terms if word_patterns[term].search(normalized))
+        return (term for term in terms if term in normalized)
+
     for row in rows:
         if fmt == "slwd":
             keys = [key for key, value in row.items() if key != "location" and
-                    any(t in value.casefold() for t in terms)]
+                    any(matching_terms(value))]
             if keys:
                 yield dict(row, matched_fields=keys)
             continue
         for key, value in fields(row):
             for line_no, line in enumerate(value.splitlines(), 1):
-                normalized = line.casefold()
-                hits = [term for term in terms if term in normalized]
+                hits = list(matching_terms(line))
                 if hits:
                     yield {"location": f"{row['location']}/{key}:L{line_no}",
                            "field": key, "text": line, "terms": hits}
@@ -88,20 +93,26 @@ def arguments():
     p.add_argument("--oem", help="exact .oem member path for multi-project inputs")
     p.add_argument("--scope", help="exact name, DN, full path, ID or unique ID prefix")
     p.add_argument("--all", action="store_true", help="search all variable tables or all bodies")
-    p.add_argument("--type", help="filter target Entity type")
+    p.add_argument("--type", help="filter Entity type; find --type lists objects, list --type counts them")
+    p.add_argument("--whole-word", action="store_true",
+                   help="var/text: match complete identifiers (uint1 does not match uint12)")
     p.add_argument("--part", choices=("body", "variables", "both"))
     p.add_argument("--ext", choices=("xml", "dat", "model", "element", "communicationsetting"))
     p.add_argument("--field", help="filter configuration XML records by node, attribute or text")
     p.add_argument("--segment", type=int, help="one-based Ladder segment number per body")
-    p.add_argument("--limit", type=int, default=40)
-    p.add_argument("--offset", type=int, default=0)
-    p.add_argument("--chars", type=int, default=3000, help="maximum characters per payload record")
+    p.add_argument("--limit", type=int, default=40, help="records per page: 1..500 (default 40)")
+    p.add_argument("--offset", type=int, default=0, help="zero-based start; resume at coverage.next_offset")
+    p.add_argument("--chars", type=int, default=3000, help="characters per payload record: 1..500000 (default 3000)")
     a = p.parse_args()
     if a.command in ("get", "ladder", "draw", "dat") and len(a.terms) != 1:
         p.error("该命令需要一个明确的查询目标")
-    if a.command in ("var", "text", "find") and not a.terms:
+    if a.command in ("var", "text") and not a.terms:
         p.error("请提供关键词")
-    if any(not t.strip() for t in a.terms) or (a.scope is not None and not a.scope.strip()):
+    if a.command == "find" and not a.terms and not a.type:
+        p.error("find 需要关键词，或用 --type 枚举某一类对象")
+    if a.whole_word and a.command not in ("var", "text"):
+        p.error("--whole-word 仅用于 var 或 text")
+    if any(not t.strip() for t in a.terms) or any(v is not None and not v.strip() for v in (a.scope, a.type)):
         p.error("查询条件不能为空")
     if a.command in ("var", "text") and bool(a.scope) == a.all:
         p.error("选择 --scope 对象 或 --all 指定搜索范围")
@@ -124,6 +135,11 @@ class Query:
     def __init__(self, a):
         self.args = a
         self.terms = [t.casefold() for t in a.terms]
+        # Compile once per query, shared across all declarations, ST and ladder members.
+        self.word_patterns = {}
+        if a.whole_word:
+            self.word_patterns = {t: re.compile(rf"(?<!\w){re.escape(t)}(?!\w)", re.ASCII)
+                                  for t in self.terms}
         self.by_id = defaultdict(list)
         self.children = defaultdict(list)
         self.files = defaultdict(list)
@@ -145,6 +161,9 @@ class Query:
         self.cov["total_matches"] += 1
         if not self.args.offset <= pos < self.args.offset + self.args.limit:
             return
+        if "id" in record:
+            # Object candidates keep their original flat fields for existing callers.
+            record = {**record, "identity": record}
         if "data" in record:
             encoded = json.dumps(record["data"], ensure_ascii=False)
             if len(encoded) > self.args.chars:
@@ -250,7 +269,7 @@ class Query:
             self.issue("unsupported", "角色和实际载荷不符，无法确认声明或正文", entity, name)
             return
         if a.command in ("var", "text"):
-            rows = search_rows(fmt, rows, self.terms)
+            rows = search_rows(fmt, rows, self.terms, self.word_patterns)
         elif a.command in ("ladder", "draw"):
             if fmt != "ladder":
                 self.issue("unsupported", "非可读梯形图", entity, name)
@@ -357,7 +376,7 @@ class Query:
                 self.issue("ambiguous", "多个精确匹配，请按 ID 或父级路径消歧")
             for i in exact or pool:
                 obj = identity(self.entities[i])
-                if exact or any(t in value.casefold() for t in self.terms for value in obj.values()):
+                if not self.terms or exact or any(t in value.casefold() for t in self.terms for value in obj.values()):
                     self.emit(obj)
             return
         # Only bind to members in the selected OEM tree when the ZIP holds several projects.
@@ -409,7 +428,7 @@ class Query:
             status = next(iter(self.issues))
         elif self.issues or page or self.truncated:
             status = "partial"
-        elif total or self.args.command == "list":
+        elif total or (self.args.command == "list" and self.out["evidence"]):
             status = "complete"
         else:
             status = "not_found"
