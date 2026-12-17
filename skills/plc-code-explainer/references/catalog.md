@@ -82,6 +82,7 @@
 | `references/template-structure-map.md` | [MAP 结构分册骨架](template-structure-map.md) | 对象清单、执行树、段索引、关系与阅读顺序 | MAP；`scripts/validate_structure_map.py` | 模板 |
 | `references/template-handbook-index.md` | [BOOKSET 多册总览与分册索引](template-handbook-index.md) | 多对象拆册 | BOOKSET | 模板 |
 | `references/example-block-handbook.md` | [当前块级手册样例：变量前置、行内注释与整体说明](example-block-handbook.md) | 新稿或检查当前版式 | HBK@3.0 | 样例 |
+| `references/example-local-ton.md` | [定时与状态保持讲解示例](example-local-ton.md) | B、C：比较计时输入与输出条件，推演优先级、未写入与复位 | 自造示例，非工程事实 | 样例 |
 | `references/example-overview.md` | [一屏总览成品示范](example-overview.md) | OVR 呈现参照 | OVR；`scripts/validate_overview.py` | 示例 |
 | `references/example-structure-map.md` | [结构地图成品示范](example-structure-map.md) | MAP 呈现参照 | MAP；`scripts/validate_structure_map.py` | 示例 |
 | `references/runtime-guidance.md` | [按需读取的PLC取证、保持、教学、稿件修订与交付细则](runtime-guidance.md) | 当前问题涉及对应难点时，按需查阅 | 核心规则与局部权威参考 | 运行参考 |

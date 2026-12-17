@@ -2,7 +2,7 @@
 from __future__ import annotations
 import re
 from markdown_fences import body_view, parse_fences
-from check_plc_comments import PLC_LANGS
+from check_plc_comments import PLC_LANGS, lex_lines
 
 from local_explanation_contract import (BLOCK_PARTS, MIN_EXECUTIONS, VARIABLE_COLUMNS,
     check_table, check_terminal, check_local_sections, execution_count, prose_content, tables, field_pattern)
@@ -16,8 +16,8 @@ BARE_PLACEHOLDERS=frozenset({'无','未知','待补','同前','见上','未分�
 SEG_MAX=25    # 单个教学代码块上限（正常按逻辑 3~8 行；超过即"一次一大段"）
 # 单一闭合结构（一个 IF/CASE/FOR/WHILE 及其全部嵌套）无法按功能拆开而不重复包裹语句；
 # 规范要求这种结构完整保留一次、再按分支锚点讲解，因此不受逐段行数上限约束。
-STRUCT_OPEN=('IF','CASE','FOR','WHILE','REPEAT')
 STRUCT_CLOSE={'IF':'END_IF','CASE':'END_CASE','FOR':'END_FOR','WHILE':'END_WHILE','REPEAT':'END_REPEAT'}
+STRUCT_WORD = re.compile(r"\b(?:" + "|".join([*STRUCT_CLOSE, *STRUCT_CLOSE.values()]) + r")\b", re.I)
 BRANCH_LABEL=re.compile(r'(?:分支|第[^\]]*(?:步|段)|CASE|状态)',re.I)
 HANDBOOK_PARTS = (
     '1. 功能定位与执行条件', '2. 源码', '3. 代码块整体讲解',
@@ -53,29 +53,33 @@ def single_closed_structure(src: str) -> bool:
     只有这种结构才允许超过 SEG_MAX：拆开它必然要重复 IF/END_IF 或复制条件头，
     与“源码原样保留一次”冲突。并列结构、顶层赋值或顶层调用都返回 False。
     """
-    depth = 0
-    opened = None
-    for raw in src.splitlines():
-        line = re.sub(r'//.*$', '', raw).strip()
-        if not line:
+    lines, errors = lex_lines(src)
+    if errors:
+        return False
+    # 以真实语句判断闭合范围。注释和字符串里的旧分支不是控制流。
+    stack = []
+    finished = False
+    for line in lines:
+        code = line["mask"].strip()
+        if not code:
             continue
-        head = re.match(r'([A-Za-z_]+)', line)
-        word = head.group(1).upper() if head else ''
-        if word in STRUCT_OPEN:
-            if depth == 0:
-                if opened is not None:
-                    return False
-                opened = word
-            depth += 1
-        elif word.startswith('END_'):
-            depth -= 1
-            if depth < 0:
-                return False
-            if depth == 0 and (opened is None or word != STRUCT_CLOSE.get(opened)):
-                return False
-        elif depth == 0:
+        if finished:
             return False
-    return opened is not None and depth == 0
+        for token in STRUCT_WORD.finditer(code):
+            word = token[0].upper()
+            if word in STRUCT_CLOSE:
+                if not stack and token.start():
+                    return False
+                stack.append(STRUCT_CLOSE[word])
+            elif not stack or word != stack.pop():
+                return False
+            elif not stack:
+                if code[token.end():].strip() not in ("", ";"):
+                    return False
+                finished = True
+        if not stack and not finished:
+            return False
+    return finished
 
 
 def branch_navigation_count(text: str) -> int:

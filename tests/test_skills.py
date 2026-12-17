@@ -114,3 +114,36 @@ class HandbookAnchors(unittest.TestCase):
             with redirect_stdout(io.StringIO()) as log:
                 self.assertEqual(validate_handbook([str(doc)]), 1)
             self.assertIn("章节标题缺少匹配锚点", log.getvalue())
+
+
+class ExplainerHandbook(unittest.TestCase):
+    skill = ROOT / "skills/plc-code-explainer"
+
+    def test_nested_old_code_does_not_break_a_closed_branch(self):
+        from block_layout import single_closed_structure
+
+        source = """IF enabled THEN
+    (* IF legacy THEN
+        (* old result *)
+    END_IF; *)
+    message := 'END_IF; // not a comment';
+    end_position := 0;
+    IF ready THEN
+        run := TRUE;
+    END_IF;
+END_IF;"""
+        self.assertTrue(single_closed_structure(source))
+        self.assertFalse(single_closed_structure(source + "\nrun := FALSE;"))
+        self.assertFalse(single_closed_structure(source + " run := FALSE;"))
+        self.assertFalse(single_closed_structure(source + "\n" + source))
+        self.assertFalse(single_closed_structure(source + "\n(* unclosed"))
+        self.assertFalse(single_closed_structure(source.replace("    END_IF;\nEND_IF;", "    END_FOR;\nEND_IF;")))
+
+    def test_local_example_teaches_the_complete_fixture(self):
+        from check_local_explanation import main as check_local
+
+        doc = self.skill / "references/example-local-ton.md"
+        source = ROOT / "evals/fixtures/local-explanation/ton-state.st"
+        with redirect_stdout(io.StringIO()) as log:
+            rc = check_local([str(doc), "--source", str(source)])
+        self.assertEqual(rc, 0, log.getvalue())
