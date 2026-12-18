@@ -83,7 +83,7 @@ class Project:
         self._open = False
 
     def __enter__(self):
-        self.members, self.read_bytes = {}, {}
+        self.members, self.read_bytes, self.total_reads = {}, {}, {}
         self.oem, self.entities, self.nodes = None, [], []
         self._files, self._cache = {}, {}
         info = _checked_stat(self.path)
@@ -111,6 +111,10 @@ class Project:
         if self._archive:
             self._archive.close()
             self._archive = None
+
+    def begin_query(self):
+        """Count logical reads independently, including hits in the shared cache."""
+        self.read_bytes = {}
 
     def _directory_entries(self):
         pending = [self.path]
@@ -184,17 +188,18 @@ class Project:
         if not self._open or path not in self.members:
             raise ValueError(f"工程未打开或成员不存在 {path!r}")
         if path in self._cache:
+            self.read_bytes[path] = len(self._cache[path])
             return self._cache[path]
         size = self.members[path]
         limit = MAX_OEM_BYTES if path.casefold().endswith(".oem") else MAX_READ_BYTES
-        if size > limit or sum(self.read_bytes.values()) + size > MAX_CACHE_BYTES:
+        if size > limit or sum(self.total_reads.values()) + size > MAX_CACHE_BYTES:
             raise ValueError(f"单项或累计读取字节数超限 {path}")
         try:
             with self._open_member(path) as stream:
                 data = stream.read(size + 1)
         except (zipfile.BadZipFile, RuntimeError, EOFError, zlib.error) as exc:
             raise ValueError(f"无法读取 ZIP 成员 {path} {exc}") from exc
-        self.read_bytes[path] = len(data)
+        self.read_bytes[path] = self.total_reads[path] = len(data)
         if len(data) != size:
             raise ValueError(f"成员实际长度与索引不符 {path}")
         self._cache[path] = data
@@ -213,6 +218,7 @@ class Project:
         elif preferred not in names:
             raise ValueError(f"找不到指定的 OEM 成员 {preferred!r}")
         if self.oem == preferred:
+            self.read(preferred)
             return
         from smc2_payload import safe_xml
 

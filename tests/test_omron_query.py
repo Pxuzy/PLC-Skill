@@ -128,6 +128,47 @@ class QueryTests(unittest.TestCase):
         self.assertEqual(empty["evidence"][0]["types"], {})
         self.assertEqual(self.run_query("find", "--scope", "Main", "--type", "NexTask")["status"], "not_found")
 
+    def test_scope_type_selects_root_without_filtering_its_children(self):
+        self.data["s/core.oem"] = self.data["s/core.oem"].replace(
+            "</sysmac>", f'<Entity type="NexAssociatedProgram" name="Main" id="{uid(20)}"/></sysmac>')
+        scope = ("--scope", "Main", "--scope-type", "Program")
+        for cmd in ("var", "text"):
+            result = self.run_query(cmd, "xSample", "--scope", "Main")
+            self.assertEqual(result["status"], "ambiguous")
+            self.assertEqual({m["identity"]["type"] for m in result["matches"]},
+                             {"NexAssociatedProgram", "Program"})
+            resolved = self.run_query(cmd, "xSample", *scope)
+            self.assertEqual(resolved["status"], "complete")
+            self.assertEqual(resolved["identity"]["id"], uid(1))
+            self.assertEqual(resolved["matches"], self.run_query(cmd, "xSample", "--scope", uid(1))["matches"])
+        bodies = self.run_query("find", *scope, "--type", "PouBody")
+        self.assertEqual([r["id"] for r in bodies["matches"]], [uid(3), uid(4)])
+        empty = self.run_query("var", "absent", *scope)
+        self.assertEqual(empty["status"], "not_found")
+        self.assertEqual(empty["coverage"]["opened"], 2)
+        self.assertEqual(self.run_query("list", "--scope", "Main", "--scope-type", "Function")["status"],
+                         "not_found")
+        self.data["s/core.oem"] = self.data["s/core.oem"].replace('name="Other"', 'name="Main"')
+        ambiguous = self.run_query("var", "xSample", *scope)
+        self.assertEqual(ambiguous["status"], "ambiguous")
+        self.assertEqual([r["id"] for r in ambiguous["matches"]], [uid(1), uid(7)])
+        self.assertEqual(ambiguous["coverage"]["opened"], 1)
+
+    def test_declared_group_precedes_context_without_hiding_real_errors(self):
+        key = f"s/{uid(2)}.xml"
+        self.data[key] = ("[SLWD]\n+GN=VAR_INPUT\tGVT=EdgeInputOutputGroup\n"
+                          "++D=BOOL\tN=xOut\tG=VAR_OUTPUT\n++D=INT\tN=index")
+        result = self.run_query("get", "Main", "--part", "variables")
+        self.assertEqual(result["status"], "complete")
+        rows = [m["data"] for m in result["matches"]]
+        self.assertEqual([d["group"] for d in rows], ["VAR_OUTPUT", "VAR_INPUT"])
+        self.assertEqual((rows[0]["GN"], rows[0]["G"]), ("VAR_INPUT", "VAR_OUTPUT"))
+        self.assertEqual(rows[0]["raw"], self.data[key].splitlines()[2])
+        self.data[key] += "\n++D=BOOL\tN=x\tN=y"
+        broken = self.run_query("get", "Main", "--part", "variables")
+        self.assertEqual(broken["status"], "partial")
+        self.assertIn("L5", broken["coverage"]["skipped"][0]["reason"])
+
     def test_whole_word_in_declarations(self):
         self.data[f"s/{uid(2)}.xml"] = "[SLWD version=1.0]\n+GN=VAR\n" + "\n".join(
             f"++D=UINT\tN={name}" for name in ("UINT1", "uint11", "uint1_2", "xuint1", "_uint1"))
@@ -152,7 +193,9 @@ class QueryTests(unittest.TestCase):
 
     def test_invalid_query_options_fail_before_opening_project(self):
         for args in (("var", "--scope", "Main"), ("text", "--all"), ("find",),
-                     ("find", "--type", " "), ("find", "Main", "--whole-word"), ("list", "--whole-word")):
+                     ("find", "--type", " "), ("find", "Main", "--whole-word"), ("list", "--whole-word"),
+                     ("find", "Main", "--scope-type", "Program"), ("batch", "--chars", "3000"),
+                     ("var", "x", "--scope", "Main", "--scope-type", " ")):
             with self.subTest(args=args):
                 run = subprocess.run([sys.executable, "-B", str(SCRIPT), str(self.archive), *args],
                                      capture_output=True)
@@ -251,3 +294,71 @@ class QueryTests(unittest.TestCase):
         result = self.run_query("get", uid(4), "--offset", "1")
         self.assertEqual(result["matches"][0]["data"]["segment"], 2)
         self.assertEqual(result["status"], "partial")
+        self.assertFalse(result["coverage"]["has_more"])
+        self.assertEqual(result["coverage"]["truncated_records"], 0)
+
+    def test_st_limit_counts_decoded_text_and_supports_exact_retry(self):
+        for size in (2980, 3000, 44164, 500001):
+            with self.subTest(size=size):
+                st = ("x := '中文'; // \"comment\"\n" * 25001)[:size]
+                self.data[f"s/{uid(3)}.xml"] = f"<StructuredTextModel><Text>{st}</Text></StructuredTextModel>"
+                result = self.run_query("get", uid(3))
+                data = result["matches"][0]["data"]
+                cov = result["coverage"]
+                self.assertEqual(data["text"], st[:3000])
+                self.assertEqual(data["truncated"], size > 3000)
+                self.assertEqual(data["total_characters"], size)
+                self.assertEqual(data["returned_characters"], min(3000, size))
+                self.assertEqual(cov["truncated_records"], int(size > 3000))
+                self.assertFalse(cov["has_more"])
+                if size <= 3000:
+                    self.assertEqual(result["status"], "complete")
+                    continue
+                self.assertEqual(result["status"], "partial")
+                self.assertEqual(cov["issues"]["truncated"], 1)
+                if size > 500000:
+                    self.assertIsNone(data["recommended_chars"])
+                    self.assertIn("500000", data["hint"])
+                else:
+                    self.assertEqual(data["recommended_chars"], size)
+                    retry = self.run_query("get", uid(3), "--chars", str(size))
+                    self.assertEqual(retry["status"], "complete")
+                    self.assertEqual(retry["matches"][0]["data"]["text"], st)
+
+    def test_pagination_and_record_clipping_are_independent(self):
+        first = self.run_query("get", "Main", "--part", "both", "--limit", "1", "--chars", "5")
+        self.assertTrue(first["coverage"]["has_more"])
+        self.assertEqual(first["coverage"]["next_offset"], 1)
+        self.assertEqual(first["coverage"]["truncated_records"], 1)
+        self.assertIn("preview", first["matches"][0]["data"])
+        self.assertNotIn("text", first["matches"][0]["data"])
+        last = self.run_query("get", "Main", "--part", "both", "--offset", "1")
+        self.assertIsNone(last["coverage"]["next_offset"])
+        self.assertFalse(last["coverage"]["has_more"])
+        self.assertEqual(last["coverage"]["issues"], {})
+        self.assertEqual(last["coverage"]["truncated_records"], 0)
+
+    def test_search_reports_mixed_hits_and_ladder_fields(self):
+        self.data[f"s/{uid(3)}.xml"] = (
+            "<StructuredTextModel><Text>xSample := 'xSample'; // xSample</Text></StructuredTextModel>")
+        result = self.run_query("text", "xSample", "--scope", "Main", "--whole-word")
+        rows = [r["data"] for r in result["matches"]]
+        self.assertEqual([h["kind"] for h in rows[0]["occurrences"]], ["code", "string", "comment"])
+        self.assertEqual(rows[1]["occurrences"][0]["kind"], "field")
+        self.assertEqual(rows[2]["occurrences"][0]["kind"], "code")
+
+    def test_occurrence_limit_is_independent_of_text_length_and_paging(self):
+        line = "x " * 1025
+        self.data[f"s/{uid(3)}.xml"] = f"<StructuredTextModel><Text>{line}</Text></StructuredTextModel>"
+        result = self.run_query("text", "x", "--scope", uid(3), "--whole-word")
+        row = result["matches"][0]["data"]
+        self.assertEqual(row["text"], line)
+        self.assertFalse(row["truncated"])
+        self.assertEqual(len(row["occurrences"]), 1024)
+        self.assertTrue(row["occurrences_truncated"])
+        self.assertEqual(result["status"], "partial")
+        coverage = result["coverage"]
+        self.assertTrue(coverage["truncated"])
+        self.assertEqual(coverage["truncated_records"], 0)
+        self.assertFalse(coverage["has_more"])
+        self.assertTrue(coverage["skipped"])

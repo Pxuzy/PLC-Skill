@@ -99,7 +99,7 @@ class Declarations(unittest.TestCase):
             self.assertEqual((rows[0]["Com"], rows[0]["comment"]), ("位置$t轴", "位置 轴"))
             self.assertEqual([r["group"] for r in rows], ["VAR", "VAR", "Input"])
             self.assertEqual((rows[2]["GN"], rows[2]["G"]), ("IO", "Input"))
-            self.assertIn("L7", issues[0])
+            self.assertEqual(issues, [])
 
     def test_empty_and_broken_are_distinct(self):
         for raw in (b"", b"<Variables/>", b"[SLWD]\n+GN=VAR"):

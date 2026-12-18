@@ -181,8 +181,7 @@ def _slwd(text):
                 row[key] = value
         if not dtype.strip() or not row.get("N", "").strip():
             issues.append(f"{location} 缺少 D 或 N")
-        if group and row.get("G") and row["G"] != group:
-            issues.append(f"{location} 显式 G 与上下文 GN 不一致")
+        # A mixed I/O group may contain explicit directions different from GN.
         row["group"] = row.get("G") or group
         row["comment"] = row.get("Com", "").replace("$t", " ")
         rows.append(row)

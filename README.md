@@ -21,11 +21,11 @@
 
 ```sh
 python -B -X utf8 skills/plc-omron-code-locator/scripts/smc2_query.py "sample.smc2" find "Main"
-python -B -X utf8 skills/plc-omron-code-locator/scripts/smc2_query.py "sample.smc2" get "Main" --part body
-python -B -X utf8 skills/plc-omron-code-locator/scripts/smc2_query.py "sample.smc2" text "xReady" --scope "Main"
+python -B -X utf8 skills/plc-omron-code-locator/scripts/smc2_query.py "sample.smc2" get "Main" --type Program --part body
+python -B -X utf8 skills/plc-omron-code-locator/scripts/smc2_query.py "sample.smc2" text "xReady" --scope "Main" --scope-type Program --whole-word
 ```
 
-更多用法见 [按范围查询 SMC2](skills/plc-omron-code-locator/references/zip-query-paths.md)。草图仅表示梯形图元素坐标。NRBF 二进制仅识别签名，私有流和受保护的程序体不作解码。
+同一工程的多项独立查询可以通过 `batch` 共用一次启动。输入示例和续查方法见 [按范围查询 SMC2](skills/plc-omron-code-locator/references/zip-query-paths.md)。草图仅表示梯形图元素坐标。NRBF 二进制仅识别签名，私有流和受保护的程序体不作解码。
 
 ## 验证与打包
 
