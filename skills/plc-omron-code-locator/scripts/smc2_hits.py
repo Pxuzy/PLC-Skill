@@ -5,6 +5,7 @@ import re
 
 
 MAX_OCCURRENCES = 1024
+MAX_EXCERPT = 160
 _BREAK = re.compile(r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
 _OPEN = re.compile(r"""//|\(\*|['"]""")
 _BLOCK = re.compile(r"\(\*|\*\)")
@@ -60,8 +61,7 @@ def _regions(line, depth):
             yield len(line), "unknown", 0
 
 
-def _positions(text, term, pattern):
-    pos = 0
+def _positions(text, term, pattern, pos=0):
     while pos < len(text):
         if pattern:
             found = pattern.search(text, pos)
@@ -74,6 +74,37 @@ def _positions(text, term, pattern):
                 return
         yield pos, term
         pos += 1
+
+
+def hidden_excerpt(line, limit, terms, word_patterns):
+    """Find the first hit not fully visible in the prefix, even past the position cap."""
+    folded = line.casefold()
+    expanded = len(line) != len(folded)
+    boundary = len(line[:limit].casefold()) if expanded else limit
+    first = None
+    for term in terms:
+        pos = max(0, boundary - len(term) + 1)
+        hit = next(_positions(folded, term, word_patterns.get(term), pos), None)
+        if hit and (first is None or hit < first):
+            first = hit
+    if first is None:
+        return None
+    start, term = first
+    end = start + len(term)
+    if expanded:
+        offset = 0
+        for i, char in enumerate(line):
+            after = offset + len(char.casefold())
+            if offset <= start < after:
+                start = i
+            if end <= after:
+                end = i + 1
+                break
+            offset = after
+    before = max(0, (MAX_EXCERPT - (end - start)) // 2)
+    left = max(0, min(start - before, len(line) - MAX_EXCERPT))
+    return {"text": line[left:left + MAX_EXCERPT], "start_column": left + 1,
+            "hit_column": start + 1, "term_truncated": end - left > MAX_EXCERPT}
 
 
 def search_text(value, terms, word_patterns, *, st):

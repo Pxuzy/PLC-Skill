@@ -12,20 +12,31 @@ MAX_OUTPUT_BYTES = 16 * 1024**2
 MAX_REQUESTS = 32
 
 
+class QueryOptionError(ValueError):
+    """Only fixed query hints are safe to return. Argparse may echo user input."""
+
+
+def _option_error(message):
+    raise QueryOptionError(message)
+
+
 def _parse(archive, job, arguments):
+    invalid = "查询参数无效，子查询不能为 batch"
     if (not isinstance(job, list) or not job or
             not all(isinstance(v, str) and "\x00" not in v for v in job)):
-        return None
+        return None, invalid
     # An argparse error or --help must not write into the JSON result stream.
     try:
         # JSON strings may contain isolated UTF-16 surrogates.
         for value in job:
             value.encode("utf-8")
         with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
-            args = arguments([str(archive), *job])
-        return args if args.command != "batch" else None
+            args = arguments([str(archive), *job], option_error=_option_error)
+        return (args, None) if args.command != "batch" else (None, invalid)
+    except QueryOptionError as exc:
+        return None, str(exc)
     except (SystemExit, ValueError):
-        return None
+        return None, invalid
 
 
 def run_batch(archive, stream, arguments, query):
@@ -48,9 +59,9 @@ def run_batch(archive, stream, arguments, query):
     try:
         with Project(archive) as project:
             for job in jobs:
-                args = _parse(archive, job, arguments)
+                args, error = _parse(archive, job, arguments)
                 if args is None:
-                    result = {"status": "error", "error": "查询参数无效，子查询不能为 batch"}
+                    result = {"status": "error", "error": error}
                 else:
                     result = query(args).run(project=project)
                 remaining -= len(json.dumps(result, ensure_ascii=False, allow_nan=False).encode("utf-8"))

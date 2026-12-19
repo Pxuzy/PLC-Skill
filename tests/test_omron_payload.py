@@ -101,6 +101,42 @@ class Declarations(unittest.TestCase):
             self.assertEqual((rows[2]["GN"], rows[2]["G"]), ("IO", "Input"))
             self.assertEqual(issues, [])
 
+    def test_continuation_columns_require_real_tabs(self):
+        for nl in ("\n", "\r\n"):
+            with self.subTest(nl=nl):
+                declaration = ("++D=BOOL\tN=xStart\tCom=first line" + nl +
+                               "second line\tAT=%I0.01\tIV=TRUE" + nl + "\tG=Input")
+                text = nl.join(("[SLWD]", "+GN=VAR", declaration, "++D=BOOL\tN=xOther"))
+                fmt, rows, issues = parse_payload(text.encode(), "Variables/")
+                self.assertEqual((fmt, issues), ("slwd", []))
+                row = rows[0]
+                self.assertEqual((row["raw"], row["location"]), (declaration, "L3-5"))
+                self.assertEqual((row["AT"], row["IV"], row["group"]), ("%I0.01", "TRUE", "Input"))
+                self.assertTrue(all(isinstance(value, str) for value in row.values()))
+                self.assertEqual(rows[1]["group"], "VAR")
+                self.assertNotIn("AT", rows[1])
+
+    def test_unconfirmed_continuation_fields_stay_in_raw(self):
+        for tail in ("AT=%I0.01", "comment AT=%I0.01", "comment$tAT=%I0.01",
+                     "\tUnknown=AT=%I0.01"):
+            with self.subTest(tail=tail):
+                declaration = f"++D=BOOL\tN=xStart\tCom=first line\n{tail}"
+                _, rows, issues = parse_payload(("[SLWD]\n" + declaration).encode(), "Variables/")
+                self.assertEqual(rows[0]["raw"], declaration)
+                self.assertNotIn("AT", rows[0])
+                self.assertNotIn("Unknown", rows[0])
+                self.assertTrue(issues)
+
+    def test_continuation_never_overwrites_existing_fields(self):
+        declaration = ("++D=BOOL\tN=xStart\tAT=%I0.00\tCom=original\n"
+                       "\tAT=%I0.01\tN=xOther\tCom=changed\tIV=TRUE\tIV=FALSE")
+        _, rows, issues = parse_payload(("[SLWD]\n" + declaration).encode(), "Variables/")
+        row = rows[0]
+        self.assertEqual((row["AT"], row["N"], row["Com"], row["IV"]),
+                         ("%I0.00", "xStart", "original", "TRUE"))
+        self.assertEqual(row["raw"], declaration)
+        self.assertTrue(any("重复" in issue for issue in issues))
+
     def test_empty_and_broken_are_distinct(self):
         for raw in (b"", b"<Variables/>", b"[SLWD]\n+GN=VAR"):
             self.assertEqual(parse_payload(raw, "Variables/"), ("empty", [], []))

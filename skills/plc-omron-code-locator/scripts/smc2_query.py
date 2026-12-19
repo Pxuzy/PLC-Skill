@@ -15,7 +15,9 @@ from smc2_payload import draw_segment, parse_payload
 
 
 POUS = {"Program", "Function", "FunctionBlock"}
-ROLES = {"PouBody", "Variables"}
+SEARCH_ROLES = {"var": "Variables", "text": "PouBody"}
+ROLES = set(SEARCH_ROLES.values())
+LIBRARIES = {"PouIFLibraryHolder", "PouIFLibrary"}
 HOLDERS = {"SourceHolder", "PouBodySourceHolder"}
 PAYLOADS = {".xml", ".dat", ".model", ".element", ".communicationsetting"}
 MAX_CHARS = 500_000
@@ -66,19 +68,31 @@ def error_reason(exc):
     return f"工程文件访问失败 ({type(exc).__name__})" if isinstance(exc, OSError) else str(exc)
 
 
-def search_rows(fmt, rows, terms, word_patterns=None):
-    def matching_terms(value):
-        normalized = value.casefold()
-        if word_patterns:
-            return (term for term in terms if word_patterns[term].search(normalized))
-        return (term for term in terms if term in normalized)
-
+def search_rows(fmt, rows, terms, word_patterns=None, name_only=False):
+    """Yield a record and the distinct folded terms found in that source row."""
     if fmt == "slwd":
         for row in rows:
-            keys = [key for key, value in row.items() if key != "location" and
-                    any(matching_terms(value))]
-            if keys:
-                yield dict(row, matched_fields=keys)
+            keys, by_term = [], defaultdict(list)
+            for key, value in row.items():
+                if key == "location" or (name_only and key != "N"):
+                    continue
+                folded = value.casefold()
+                for term in terms:
+                    if name_only:
+                        hit = term == folded
+                    elif word_patterns:
+                        hit = word_patterns[term].search(folded)
+                    else:
+                        hit = term in folded
+                    if hit:
+                        by_term[term].append(key)
+                        if not keys or keys[-1] != key:
+                            keys.append(key)
+            if by_term:
+                match = dict(row, matched_fields=keys)
+                if len(terms) > 1:
+                    match["matched_fields_by_term"] = by_term
+                yield match, by_term
         return
 
     from smc2_hits import MAX_OCCURRENCES, search_text
@@ -91,10 +105,10 @@ def search_rows(fmt, rows, terms, word_patterns=None):
                          "occurrences": occurrences[:MAX_OCCURRENCES]}
                 if len(occurrences) > MAX_OCCURRENCES:
                     match["occurrences_truncated"] = True
-                yield match
+                yield match, hits
 
 
-def arguments(argv=None):
+def arguments(argv=None, *, option_error=None):
     p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     p.add_argument("archive", type=Path)
     p.add_argument("command", choices="members list find var text get ladder draw dat batch".split(),
@@ -107,6 +121,8 @@ def arguments(argv=None):
     p.add_argument("--type", help="filter Entity type; find --type lists objects, list --type counts them")
     p.add_argument("--whole-word", action="store_true",
                    help="var/text: match complete identifiers (uint1 does not match uint12)")
+    p.add_argument("--name-only", action="store_true",
+                   help="var: match the declaration name (N) exactly, ignoring case")
     p.add_argument("--part", choices=("body", "variables", "both"))
     p.add_argument("--ext", choices=("xml", "dat", "model", "element", "communicationsetting"))
     p.add_argument("--field", help="filter configuration XML records by node, attribute or text")
@@ -116,6 +132,12 @@ def arguments(argv=None):
     p.add_argument("--chars", type=int, default=3000, help="text or structured record characters: 1..500000 (default 3000)")
     argv = sys.argv[1:] if argv is None else argv
     a = p.parse_args(argv)
+    option_error = option_error or p.error
+    role = SEARCH_ROLES.get(a.command)
+    if role and a.type is not None and a.type.casefold() != role.casefold():
+        option_error(f"{a.command} --type 仅允许 {role}，限定对象请用 --scope 和 --scope-type，枚举请用 find --type")
+    if a.name_only and a.command != "var":
+        option_error("--name-only 仅用于 var")
     if a.command == "batch" and len(argv) != 2:
         p.error("batch 只接收工程路径，各项查询参数放在标准输入的 JSON 数组中")
     if a.scope_type is not None and not a.scope:
@@ -151,26 +173,40 @@ def arguments(argv=None):
 class Query:
     def __init__(self, a):
         self.args = a
+        self.role = SEARCH_ROLES.get(a.command)
         self.terms = [t.casefold() for t in a.terms]
+        self.counted_members = set()
+        if self.role:
+            self.term_counts = {}
+            for term, original in zip(self.terms, a.terms):
+                self.term_counts.setdefault(term, {"term": original, "records": 0})
+            self.terms = list(self.term_counts)
         # Compile once per query, shared across all declarations, ST and ladder members.
         self.word_patterns = {}
         if a.whole_word:
-            self.word_patterns = {t: re.compile(rf"(?<!\w){re.escape(t)}(?!\w)", re.ASCII)
+            self.word_patterns = {t: re.compile(rf"(?<!\w){re.escape(t)}(?!\w)")
                                   for t in self.terms}
         self.by_id = defaultdict(list)
         self.children = defaultdict(list)
         self.files = defaultdict(list)
         self.cov = {"opened": 0, "total_matches": 0, "skipped": [], "offset": a.offset}
+        if self.role or a.command == "get":
+            self.cov["unique_source_records"] = 0
+        if self.role:
+            self.cov.update(search_complete=False, target_entities=0, missing_roles=0,
+                            searched_targets=0, empty_targets=0, partial_targets=0,
+                            term_summary=list(self.term_counts.values()))
         self.out = {"query": {**vars(a), "archive": None}, "status": "not_found",
                     "identity": None, "location": None, "matches": [], "evidence": [],
                     "coverage": self.cov}
         self.issues = Counter()
         self.truncated_records = 0
 
-    def issue(self, status, reason, entity=None, member=None):
+    def issue(self, status, reason, entity=None, member=None, code=None):
         self.issues[status] += 1
         if len(self.cov["skipped"]) < 40:
-            self.cov["skipped"].append({"status": status, "reason": reason[:500], "member": member,
+            self.cov["skipped"].append({"status": status, "code": code or status,
+                                        "reason": reason[:500], "member": member,
                                         "identity": identity(entity) if entity else None})
 
     def emit(self, record):
@@ -192,7 +228,8 @@ class Query:
         total, limit = len(value), self.args.chars
         if plain and data.get("occurrences_truncated"):
             self.cov["occurrences_truncated"] = True
-            self.issue("partial", "单行命中位置过多，请按字段和原行复核", member=record["member"])
+            self.issue("partial", "单行命中位置过多，请按字段和原行复核",
+                       member=record["member"], code="occurrences_truncated")
         if total <= limit:
             if plain:
                 return dict(data, total_characters=total, returned_characters=total, truncated=False)
@@ -200,6 +237,11 @@ class Query:
         self.truncated_records += 1
         # Clip decoded source, never its JSON representation. Other payloads are previews only.
         result = dict(data, text=value[:limit]) if plain else {"preview": value[:limit]}
+        if self.args.command == "text":
+            from smc2_hits import hidden_excerpt
+            excerpt = hidden_excerpt(value, limit, data["terms"], self.word_patterns)
+            if excerpt:
+                result["excerpt"] = excerpt
         retry = total if total <= MAX_CHARS else None
         result.update(truncated=True, characters=total, total_characters=total,
                       returned_characters=limit, recommended_chars=retry,
@@ -261,7 +303,7 @@ class Query:
                 candidates = {str(path), str(PurePosixPath(self.project.oem).parent / path)}
                 found = candidates.intersection(self.in_scope)
                 if not found:
-                    self.issue("partial", "显式路径无匹配成员", e)
+                    self.issue("partial", "显式路径无匹配成员", e, code="missing_member")
                     return []
                 paths.update(found)
             if len(paths) != 1 or (names and not paths.issubset(names)):
@@ -283,7 +325,7 @@ class Query:
         try:
             raw = self.project.read(name)
         except (ValueError, OSError) as exc:
-            self.issue(error_status(exc), error_reason(exc), entity, name)
+            self.issue(error_status(exc), error_reason(exc), entity, name, "read_failed")
             return
         fmt, rows, warnings = parse_payload(raw, kind)
         stats = {"member": name, "format": fmt, "size": len(raw), "sha256": sha256(raw).hexdigest(),
@@ -293,32 +335,55 @@ class Query:
         if fmt == "ladder":
             stats.update(elements=dict(Counter(str(c.get("__type", "?")) for row in rows for c in row["CLs"])),
                          VLs=sum(len(row.get("VLs", [])) for row in rows))
+        if self.role and fmt == "empty" and not warnings:
+            self.cov["empty_targets"] += 1
+            return
         if fmt in ("unknown", "nrbf", "encrypted", "empty"):
             state = {"unknown": "unsupported", "nrbf": "unsupported"}.get(fmt, fmt)
-            self.issue(state, " / ".join(warnings[:3]) or fmt, entity, name)
+            if self.role and fmt == "empty":
+                state = "partial"
+            self.issue(state, " / ".join(warnings[:3]) or fmt, entity, name,
+                       "parse_failed" if fmt == "unknown" else state)
             if fmt != "nrbf" or a.command != "dat":
                 return
         elif warnings:
-            self.issue("partial" if rows else "error", " / ".join(warnings[:3]), entity, name)
+            self.issue("partial" if rows else "error", " / ".join(warnings[:3]), entity, name,
+                       "partial_parse" if rows else "parse_failed")
+            if not rows:
+                return
         if (etype == "Variables" and fmt != "slwd") or (etype == "PouBody" and fmt not in ("st", "ladder")):
             self.issue("unsupported", "角色和实际载荷不符，无法确认声明或正文", entity, name)
             return
-        if a.command in ("var", "text"):
-            rows = search_rows(fmt, rows, self.terms, self.word_patterns)
+        # Each alias of a member yields the same ordered locations and fields
+        # under a single query. Count one pass, but emit every owner on its page.
+        source = (name, fmt)
+        count_source = source not in self.counted_members
+        self.counted_members.add(source)
+        if self.role:
+            rows = search_rows(fmt, rows, self.terms, self.word_patterns, a.name_only)
         elif a.command in ("ladder", "draw"):
             if fmt != "ladder":
                 self.issue("unsupported", "非可读梯形图", entity, name)
                 return
             stats["topology"] = "unverified"
         for row in rows:
+            if self.role:
+                row, hits = row
+                if count_source:
+                    for term in hits:
+                        self.term_counts[term]["records"] += 1
             if a.segment and a.segment != row.get("segment"):
                 continue
             if a.field and a.field.casefold() not in json.dumps(row, ensure_ascii=False).casefold():
                 continue
             if a.command == "draw":
                 row = dict(row, sketch=draw_segment(row), topology="unverified")
+            if count_source and "unique_source_records" in self.cov:
+                self.cov["unique_source_records"] += 1
             self.emit({"identity": identity(entity) if entity else None, "member": name,
                        "location": row["location"], "format": fmt, "data": row})
+        if self.role:
+            self.cov["partial_targets" if warnings else "searched_targets"] += 1
 
     def member_query(self):
         names = self.project.members
@@ -343,14 +408,31 @@ class Query:
     def targets(self, pool):
         a = self.args
         entities = self.entities
-        if a.command in ("text", "var"):
-            role = "Variables" if a.command == "var" else "PouBody"
-            return [i for i in pool if entities[i]["type"] == role]
+        if self.role:
+            # OEM order is parent first. A nested POU starts its own set of roles.
+            owners, missing, ids = {}, {}, []
+            for i in pool:
+                e = entities[i]
+                if e["type"] in POUS:
+                    owners[i] = i
+                    missing[i] = e
+                else:
+                    owners[i] = owners.get(e["parent"])
+                    if e["type"] == self.role:
+                        ids.append(i)
+                        missing.pop(owners[i], None)
+            self.cov["missing_roles"] = len(missing)
+            if not ids:
+                self.issue("partial", "指定范围内未定位到目标角色，未检索载荷", code="no_target_role")
+            code = "missing_body" if self.role == "PouBody" else "missing_variables"
+            for e in missing.values():
+                self.issue("partial", f"未定位到所属 {self.role} 角色", e, code=code)
+            return ids
         i = self.resolve(pool, self.terms[0])
         if i is None:
             return []
         e = entities[i]
-        if e["type"] in {"PouIFLibraryHolder", "PouIFLibrary"}:
+        if e["type"] in LIBRARIES:
             self.issue("library_reference", "库引用", e)
             return []
         if e["type"] in HOLDERS:
@@ -400,9 +482,18 @@ class Query:
                 pool = [i for i in pool if self.entities[i]["type"].casefold() == a.scope_type.casefold()]
             scope = self.resolve(pool, a.scope.casefold())
             if scope is None:
+                if self.role and not self.issues:
+                    self.issue("not_found", "未找到指定范围，未检索载荷", code="scope_not_found")
                 return
-            pool = list(self.descendants(scope, self.entities[scope]["type"] in POUS))
-        if a.type:
+            scope_type = self.entities[scope]["type"]
+            if self.role and scope_type in LIBRARIES:
+                self.issue("library_reference", "库引用", self.entities[scope])
+                return
+            if self.role and scope_type in ROLES:
+                pool = [scope]
+            else:
+                pool = list(self.descendants(scope, scope_type in POUS))
+        if a.type and not self.role:
             pool = [i for i in pool if self.entities[i]["type"].casefold() == a.type.casefold()]
         if a.command == "list":
             self.out["evidence"] = [{"types": dict(Counter(self.entities[i]["type"] for i in pool))}]
@@ -433,14 +524,12 @@ class Query:
                 self.files[key].append(name)
         targets = self.targets(pool)
         self.cov["target_entities"] = len(targets)
-        if not targets and a.scope and a.command in ("text", "var"):
-            self.issue("partial", "指定范围内未定位到目标角色，未检索载荷")
         for i in targets:
             e = self.entities[i]
             before = sum(self.issues.values())
             names = self.bind(i)
             if not names and sum(self.issues.values()) == before:
-                self.issue("partial", "缺少对应成员或扩展名不匹配", e)
+                self.issue("partial", "缺少对应成员或扩展名不匹配", e, code="missing_member")
             for name in names:
                 self.payload(name, e)
 
@@ -466,7 +555,16 @@ class Query:
         if self.truncated_records:
             self.cov["issues"]["truncated"] = self.truncated_records
         candidates_only = "ambiguous" in self.issues and not self.out["evidence"]
-        if len(self.issues) == 1 and (not total or candidates_only or self.args.command == "dat"):
+        if self.role:
+            cov = self.cov
+            checked = cov["searched_targets"] + cov["empty_targets"]
+            cov["unread_targets"] = cov["target_entities"] - checked - cov["partial_targets"]
+            cov["search_complete"] = checked > 0 and checked == cov["target_entities"] and not cov["missing_roles"]
+        if self.role and self.cov["search_complete"] and not self.cov["searched_targets"]:
+            status = "empty"
+        elif self.role and (checked or self.cov["partial_targets"]) and not self.cov["search_complete"]:
+            status = "partial"
+        elif len(self.issues) == 1 and (not total or candidates_only or self.args.command == "dat"):
             status = next(iter(self.issues))
         elif self.issues or page or self.truncated_records:
             status = "partial"

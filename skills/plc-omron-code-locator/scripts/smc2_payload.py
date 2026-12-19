@@ -124,6 +124,8 @@ def _xml_payload(root, kind):
         if not source.strip():
             if any(_local(child.tag) != "Text" or (child.tail or "").strip() for child in node):
                 return "unknown", [], [f"{path} 无法确认 ST 正文结构"]
+            if kind.partition("/")[0] == "Variables":
+                return "unknown", [], [f"{path} 空 ST 模型不能证明变量表为空"]
             return "empty", [], []
         if any(_local(k) == "type" and v.split(":")[-1] == "string" for k, v in node.items()):
             if source.lstrip().startswith("<"):
@@ -145,6 +147,9 @@ def _xml_payload(root, kind):
             row["tail"] = node.tail
         rows.append(row)
     return "xml", rows, []
+
+
+_SLWD_FIELD = re.compile(r"\b(?:D|GN|N|G|Com|AT|IV|RO|Const|Ord|A|NTP)=", re.ASCII)
 
 
 def _slwd(text):
@@ -172,6 +177,16 @@ def _slwd(text):
         dtype, *columns = line[4:].split("\t")
         row = {"D": dtype, "GN": group, "location": location,
                "raw": "".join(lines[start - 1:i]).removesuffix("\n").removesuffix("\r")}
+        for j in range(start, i):
+            # Only physical TABs can start a new column. The prefix may be comment text.
+            prefix, *tail = lines[j].rstrip("\r\n").split("\t")
+            if _SLWD_FIELD.search(prefix.replace("$t", " ")):
+                issues.append(f"L{j + 1} SLWD 续行疑似字段前缺少 TAB，仅保留原文")
+            for part in tail:
+                if _SLWD_FIELD.match(part):
+                    columns.append(part)
+                elif part:
+                    issues.append(f"L{j + 1} SLWD 续行字段归属不明，仅保留原文")
         for part in columns:
             key, sep, value = part.partition("=")
             if not sep or not key or key in row or key in ("group", "comment"):
@@ -303,7 +318,10 @@ def parse_payload(raw: bytes, kind: str) -> tuple[str, list[dict], list[str]]:
                 issues.append("已隐藏 XML 敏感字段值，如需核对请在本地查看")
             return fmt, rows, issues
         if re.match(r"(?:\[SLWD(?:[ \t][^\]\r\n]*)?\]|/SLWD(?:[ \t][^\r\n]*)?)(?=\s|$)", head):
-            return _slwd(text)
+            result = _slwd(text)
+            if result[0] == "empty" and kind.partition("/")[0] == "PouBody":
+                return "unknown", [], ["空 SLWD 变量表不能证明程序体为空"]
+            return result
         if head.startswith(("{", "[")) or "Ladder" in kind:
             return _ladder(text, kind)
     except ValueError as exc:

@@ -191,9 +191,116 @@ class QueryTests(unittest.TestCase):
         literal = self.run_query("text", "rack.uint1[0]", *args, "--whole-word")
         self.assertEqual([r["data"]["text"] for r in literal["matches"]], ["x := rack.UINT1[0];"])
 
+    def test_unicode_word_boundaries_and_name_only(self):
+        self.data[f"s/{uid(2)}.xml"] = ("[SLWD]\n++D=BOOL\tN=启动\n++D=BOOL\tN=电机启动\n"
+                                         "++D=BOOL\tN=启动完成\n++D=BOOL\tN=xRun\tCom=启动")
+        self.data[f"s/{uid(3)}.xml"] = (
+            "<StructuredTextModel><Text>电机启动\n启动\n启动完成\n轴.启动[0]\n启动xRun\nxRun启动"
+            "</Text></StructuredTextModel>")
+        scope = ("--scope", "Main")
+        exact = self.run_query("var", "启动", "XRUN", *scope, "--name-only")
+        self.assertEqual([m["data"]["N"] for m in exact["matches"]], ["启动", "xRun"])
+        self.assertTrue(all(m["data"]["matched_fields"] == ["N"] for m in exact["matches"]))
+        self.assertEqual(len(self.run_query("var", "启动", *scope, "--name-only")["matches"]), 1)
+        self.assertEqual(len(self.run_query("var", "启动", *scope, "--whole-word")["matches"]), 2)
+        self.assertEqual(len(self.run_query("var", "启动", *scope)["matches"]), 4)
+        text = self.run_query("text", "启动", "xRun", *scope, "--whole-word")
+        self.assertEqual([m["data"]["text"] for m in text["matches"]], ["启动", "轴.启动[0]"])
+        self.assertEqual(text["status"], "complete")
+        self.assertEqual(text["coverage"]["term_summary"],
+                         [{"term": "启动", "records": 2}, {"term": "xRun", "records": 0}])
+
+    def test_term_summary_counts_source_rows_before_paging(self):
+        self.data[f"s/{uid(2)}.xml"] = ("[SLWD]\n++D=BOOL\tN=xStart\tCom=xStart xStart\n"
+                                         "++D=BOOL\tN=xStop\tCom=xStart")
+        args = ("var", "XStart", "xStart", "xStop", "missing", "--scope", "Main", "--limit", "1")
+        first = self.run_query(*args)
+        last = self.run_query(*args, "--offset", "1")
+        for page in (first, last):
+            cov = page["coverage"]
+            self.assertEqual(page["status"], "partial")
+            self.assertTrue(cov["search_complete"])
+            self.assertEqual(cov["term_summary"], [{"term": "XStart", "records": 2},
+                                                   {"term": "xStop", "records": 1},
+                                                   {"term": "missing", "records": 0}])
+        self.assertIsNone(last["coverage"]["next_offset"])
+        data = last["matches"][0]["data"]
+        self.assertIn("N", data["matched_fields"])
+        self.assertIn("N", data["matched_fields_by_term"]["xstop"])
+        self.assertNotIn("N", data["matched_fields_by_term"]["xstart"])
+        self.assertIn("Com", data["matched_fields_by_term"]["xstart"])
+        args = ("text", "xSample", "held", "--scope", "Main", "--limit", "1")
+        for pos in ("0", "3"):
+            cov = self.run_query(*args, "--offset", pos)["coverage"]
+            self.assertEqual(cov["term_summary"], [{"term": "xSample", "records": 4},
+                                                   {"term": "held", "records": 1}])
+            self.assertEqual(cov["unique_source_records"], 4)
+
+    def test_shared_members_keep_each_owner_and_count_each_source_once(self):
+        self.data["s/core.oem"] = """<Entity name="Main" type="Program">
+             <Entity name="A" type="PouBody" FilePath="shared.xml"/>
+             <Entity name="B" type="PouBody" FilePath="shared.xml"/>
+             <Entity name="C" type="PouBody" FilePath="other.xml"/>
+             <Entity name="V1" type="Variables" FilePath="decl.xml"/>
+             <Entity name="V2" type="Variables" FilePath="decl.xml"/>
+           </Entity>"""
+        self.data["s/shared.xml"] = self.data["s/other.xml"] = (
+            "<StructuredTextModel><Text>xReady := xReady;\nxReady := TRUE;</Text></StructuredTextModel>")
+        self.data["s/decl.xml"] = "[SLWD]\n++D=BOOL\tN=xReady"
+        for cmd, total, unique in (("var", 2, 1), ("text", 6, 4)):
+            page = self.run_query(cmd, "xReady", "--scope", "Main", "--limit", "1", "--offset", "1")
+            cov = page["coverage"]
+            self.assertTrue(cov["search_complete"])
+            self.assertEqual((cov["total_matches"], cov["unique_source_records"]), (total, unique))
+            self.assertEqual(cov["term_summary"], [{"term": "xReady", "records": unique}])
+        full = self.run_query("text", "xReady", "--scope", "Main")
+        self.assertEqual([m["identity"]["name"] for m in full["matches"]], list("AABBCC"))
+        self.assertEqual(full["coverage"]["opened"], 3)
+        both = self.run_query("get", "Main", "--part", "both")
+        self.assertEqual([m["identity"]["name"] for m in both["matches"]], ["A", "B", "C", "V1", "V2"])
+        self.assertEqual(both["coverage"]["unique_source_records"], 3)
+
+    def test_text_excerpt_keeps_source_columns_and_original_prefix(self):
+        for line, word, limit, column, incomplete in (
+                (" " * 3050 + "xReady := TRUE;", "xReady", 3000, 3051, False),
+                ("ß " + "xReady := TRUE;", "XREADY", 5, 3, False),
+                ("x " + "a" * 161, "a" * 161, 2, 3, True)):
+            with self.subTest(column=column):
+                self.data[f"s/{uid(3)}.xml"] = f"<StructuredTextModel><Text>{line}</Text></StructuredTextModel>"
+                args = ("text", word, "--scope", uid(3), "--whole-word", "--chars")
+                result = self.run_query(*args, str(limit))
+                self.assertTrue(result["coverage"]["search_complete"])
+                row = result["matches"][0]["data"]
+                self.assertEqual(row["text"], line[:limit])
+                self.assertEqual(row["occurrences"][0]["column"], column)
+                excerpt = row["excerpt"]
+                start = excerpt["start_column"] - 1
+                self.assertLessEqual(len(excerpt["text"]), 160)
+                self.assertEqual(excerpt["text"], line[start:start + len(excerpt["text"])])
+                self.assertEqual(excerpt["term_truncated"], incomplete)
+                self.assertEqual(excerpt["hit_column"], column)
+                self.assertTrue(excerpt["text"][column - 1 - start:].casefold().startswith(word[:160].casefold()))
+                retry = self.run_query(*args, str(row["recommended_chars"]))["matches"][0]["data"]
+                self.assertEqual(retry["text"], line)
+                self.assertNotIn("excerpt", retry)
+        self.data[f"s/{uid(3)}.xml"] = "<StructuredTextModel><Text>ß long</Text></StructuredTextModel>"
+        visible = self.run_query("text", "ss", "--scope", uid(3), "--chars", "1")
+        self.assertNotIn("excerpt", visible["matches"][0]["data"])
+
+    def test_term_beyond_occurrence_cap_still_has_an_excerpt_and_count(self):
+        line = "x " * 1025 + "xLate"
+        self.data[f"s/{uid(3)}.xml"] = f"<StructuredTextModel><Text>{line}</Text></StructuredTextModel>"
+        result = self.run_query("text", "x", "xLate", "--scope", uid(3), "--whole-word", "--chars", "2050")
+        cov = result["coverage"]
+        self.assertTrue(cov["search_complete"])
+        self.assertTrue(cov["occurrences_truncated"])
+        self.assertEqual(cov["term_summary"], [{"term": "x", "records": 1}, {"term": "xLate", "records": 1}])
+        self.assertEqual(result["matches"][0]["data"]["excerpt"]["hit_column"], 2051)
+
     def test_invalid_query_options_fail_before_opening_project(self):
         for args in (("var", "--scope", "Main"), ("text", "--all"), ("find",),
                      ("find", "--type", " "), ("find", "Main", "--whole-word"), ("list", "--whole-word"),
+                     ("text", "x", "--all", "--name-only"), ("find", "Main", "--name-only"),
                      ("find", "Main", "--scope-type", "Program"), ("batch", "--chars", "3000"),
                      ("var", "x", "--scope", "Main", "--scope-type", " ")):
             with self.subTest(args=args):
@@ -202,6 +309,128 @@ class QueryTests(unittest.TestCase):
                 self.assertEqual(run.returncode, 2)
                 self.assertFalse(run.stdout)
                 self.assertTrue(run.stderr)
+
+    def test_search_type_is_a_role_not_a_scope(self):
+        for cmd, role in (("var", "Variables"), ("text", "PouBody")):
+            run = subprocess.run([sys.executable, "-B", "-X", "utf8", str(SCRIPT), str(self.archive),
+                                  cmd, "xSample", "--all", "--type", "Program"],
+                                 capture_output=True, encoding="utf8")
+            self.assertEqual((run.returncode, run.stdout), (2, ""))
+            self.assertIn(role, run.stderr)
+            self.assertIn("--scope-type", run.stderr)
+            self.assertNotIn(self.archive.name, run.stderr)
+            good = self.run_query(cmd, "xSample", "--scope", "Main", "--scope-type", "Program",
+                                  "--type", role.lower())
+            self.assertEqual(good["status"], "complete")
+            self.assertTrue(good["coverage"]["search_complete"])
+
+    def test_search_missing_scope_zero_roles_and_ambiguity(self):
+        missing = self.run_query("text", "x", "--scope", "Nowhere")
+        self.assertEqual(missing["status"], "not_found")
+        self.assertEqual(missing["coverage"]["skipped"][0]["code"], "scope_not_found")
+        ambiguous = self.run_query("text", "x", "--scope", "Cycle")
+        self.assertEqual(ambiguous["status"], "ambiguous")
+        self.assertEqual(ambiguous["coverage"]["unique_source_records"], 0)
+        self.assertEqual(ambiguous["coverage"]["term_summary"], [{"term": "x", "records": 0}])
+        for result in (missing, ambiguous):
+            self.assertFalse(result["coverage"]["search_complete"])
+        self.data["s/core.oem"] = '<Entity name="Main" type="Program"/>'
+        for scope in (("--all",), ("--scope", "Main")):
+            result = self.run_query("text", "x", *scope)
+            cov = result["coverage"]
+            self.assertEqual((result["status"], cov["target_entities"], cov["opened"]), ("partial", 0, 1))
+            self.assertFalse(cov["search_complete"])
+            self.assertIn("no_target_role", [issue["code"] for issue in cov["skipped"]])
+
+    def test_search_checks_nearest_owner_before_filtering_roles(self):
+        self.data["s/core.oem"] = f"""<Entity name="Unit" type="Folder">
+            <Entity type="Program" name="Parent">
+              <Entity type="Folder"><Entity type="FunctionBlock" name="Child">
+                <Entity type="Folder"><Entity type="PouBody" id="{uid(3)}"/></Entity>
+              </Entity></Entity>
+            </Entity>
+            <Entity type="Function" name="MissingFile"><Entity type="PouBody" id="{uid(8)}"/></Entity>
+            <Entity type="Variables" name="Global" id="{uid(2)}"/>
+          </Entity>"""
+        for scope in (("--all",), ("--scope", "Unit")):
+            result = self.run_query("text", "xSample", *scope, "--type", "PouBody")
+            cov = result["coverage"]
+            self.assertEqual((result["status"], cov["total_matches"], cov["target_entities"]), ("partial", 1, 2))
+            self.assertEqual((cov["opened"], cov["unread_targets"]), (2, 1))
+            self.assertFalse(cov["search_complete"])
+            self.assertEqual([(r["code"], r["identity"]["name"]) for r in cov["skipped"]],
+                             [("missing_body", "Parent"), ("missing_member", "")])
+        self.assertEqual(self.run_query("text", "xSample", "--scope", "Parent")["matches"], [])
+        self.assertEqual(self.run_query("text", "xSample", "--scope", "Child")["status"], "complete")
+        self.assertEqual(self.run_query("var", "xSample", "--scope", "Global")["status"], "complete")
+        declarations = self.run_query("var", "xSample", "--all")
+        self.assertEqual(declarations["status"], "partial")
+        self.assertEqual(len(declarations["matches"]), 1)
+        self.assertEqual([r["code"] for r in declarations["coverage"]["skipped"]], ["missing_variables"] * 3)
+
+    def test_search_empty_mixed_and_unread_contents(self):
+        empty = "<StructuredTextModel><Text/></StructuredTextModel>"
+        self.data[f"s/{uid(4)}.xml"] = empty
+        for word, status in (("xSample", "complete"), ("unknown", "not_found")):
+            result = self.run_query("text", word, "--scope", "Main")
+            cov = result["coverage"]
+            self.assertEqual(result["status"], status)
+            self.assertTrue(cov["search_complete"])
+            self.assertEqual((cov["searched_targets"], cov["empty_targets"], cov["skipped"]), (1, 1, []))
+        self.data[f"s/{uid(3)}.xml"] = empty
+        result = self.run_query("text", "x", "--scope", "Main")
+        self.assertEqual((result["status"], result["coverage"]["empty_targets"]), ("empty", 2))
+        self.assertTrue(result["coverage"]["search_complete"])
+        self.data[f"s/{uid(2)}.xml"] = "[SLWD]\n+GN=VAR"
+        self.assertEqual(self.run_query("var", "x", "--scope", "Main")["status"], "empty")
+        del self.data[f"s/{uid(3)}.xml"]
+        result = self.run_query("text", "x", "--scope", "Main")
+        self.assertEqual(result["status"], "partial")
+        self.assertFalse(result["coverage"]["search_complete"])
+        self.assertEqual(self.run_query("text", "x", "--scope", "Secret")["status"], "encrypted")
+
+    def test_empty_payload_must_be_compatible_with_selected_role(self):
+        self.data[f"s/{uid(3)}.xml"] = "[SLWD]\n+GN=VAR"
+        self.data[f"s/{uid(2)}.xml"] = "<StructuredTextModel><Text/></StructuredTextModel>"
+        for command, target in (("text", uid(3)), ("var", uid(2))):
+            with self.subTest(command=command):
+                result = self.run_query(command, "xSample", "--scope", target)
+                self.assertEqual(result["status"], "unsupported")
+                self.assertFalse(result["coverage"]["search_complete"])
+                self.assertEqual(result["coverage"]["empty_targets"], 0)
+                self.assertEqual(result["coverage"]["unread_targets"], 1)
+
+    def test_direct_role_scope_does_not_expand_to_nested_pou(self):
+        self.data["s/core.oem"] = f"""<Entity type="Variables" id="{uid(2)}">
+            <Entity type="FunctionBlock" name="Other">
+              <Entity type="Variables" id="{uid(10)}"/>
+              <Entity type="PouBody" id="{uid(3)}"/>
+            </Entity>
+          </Entity>"""
+        self.data[f"s/{uid(10)}.xml"] = "[SLWD]\n++D=INT\tN=unrelated"
+        result = self.run_query("var", "unrelated", "--scope", uid(2))
+        self.assertEqual(result["status"], "not_found")
+        self.assertEqual(result["coverage"]["opened_paths"], ["s/core.oem", f"s/{uid(2)}.xml"])
+        self.assertTrue(result["coverage"]["search_complete"])
+        text = self.run_query("text", "xSample", "--scope", uid(2))
+        self.assertEqual(text["status"], "partial")
+        self.assertEqual(text["coverage"]["opened"], 1)
+        self.assertFalse(text["coverage"]["search_complete"])
+
+    def test_unread_or_partially_parsed_targets_cannot_prove_absence(self):
+        self.data[f"s/{uid(4)}.xml"] = "<broken"
+        result = self.run_query("text", "absent", "--scope", "Main")
+        self.assertEqual(result["status"], "partial")
+        self.assertFalse(result["coverage"]["search_complete"])
+        self.assertEqual(result["coverage"]["skipped"][0]["code"], "parse_failed")
+        self.data[f"s/{uid(2)}.xml"] += "\n++D=BOOL\tN=a\tN=b"
+        partial = self.run_query("var", "xSample", "absent", "--scope", "Main")
+        self.assertEqual(partial["status"], "partial")
+        cov = partial["coverage"]
+        self.assertFalse(cov["search_complete"])
+        self.assertEqual(cov["partial_targets"], 1)
+        self.assertEqual(cov["skipped"][0]["code"], "partial_parse")
+        self.assertEqual(cov["term_summary"], [{"term": "xSample", "records": 1}, {"term": "absent", "records": 0}])
 
     def test_roles_scope_and_escaping(self):
         result = self.run_query("get", "Main", "--part", "body")

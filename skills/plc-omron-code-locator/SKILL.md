@@ -22,7 +22,8 @@ python -B -S -X utf8 scripts/smc2_query.py "sample.smc2" get "Main" --type Progr
 | 需要的结果 | 查询参数 |
 |---|---|
 | 正文、声明或两者 | `get Main --type Program --part body`，完整声明表用 `variables`，两者用 `both` |
-| 变量声明、地址 | `var uint1 --scope Main --scope-type Program --whole-word`，核对 `matched_fields` 和名称 `N`，区分地址 `AT` 与注释 `Com` |
+| 精确声明名 | `var uint1 --scope Main --scope-type Program --name-only`，只匹配名称 `N` |
+| 地址、注释、声明片段 | `var "%I0.00" --scope Main`，核对 `matched_fields`、地址 `AT` 与注释 `Com` |
 | 变量使用位置 | `text uint1 uint2 --scope Main --scope-type Program --whole-word`，逐个核对 `data.occurrences` |
 | 代码片段、注释、名称片段 | `text "片段" --scope Main`，查声明表用 `var` |
 | 对象位置、路径或 GUID | `find Main` |
@@ -32,18 +33,18 @@ python -B -S -X utf8 scripts/smc2_query.py "sample.smc2" get "Main" --type Progr
 | 任务、轴、从站或 PDO 字段 | `get TaskA --ext xml --field AssociatedProgramData`；已知 DAT 用 `dat module.dat --field PdoEntry` |
 | 归档成员、大小 | `members ".oem"` 只查目录 |
 
-- 已知类型时用 `--scope-type` 限定范围根，用 `--type` 筛选目标。查功能块把示例中的 `Program` 换为 `FunctionBlock`。已有确切 ID 或完整路径就直接复用。仅在明确要求全工程时用 `--all` 替换范围参数。
-- 同一范围和匹配方式的多个关键词一次传入，按任一命中。完整标识符加 `--whole-word`，如 `uint1` 可命中 `rack.uint1[0]`，不会命中 `uint12`。ST 同行要区分代码 `code`、注释和字符串。梯形图的 `field` 也可能是变量引用，需核对元素及参数路径。读写、调用和实例归属还需上下文证据。
-- 同一工程有多项独立需求时，优先用 `batch` 一次查询。通过标准输入传 UTF-8 JSON，例如 `[["var","uint1","--scope","Main","--scope-type","Program","--whole-word"],["text","uint1","--scope","Main","--scope-type","Program","--whole-word"]]`。按顺序核对 `results[]`，整批超限从 `coverage.next_request` 续查。后项依赖前项的候选时分步执行。
+- `var/text` 省略 `--type`。已知程序或功能块时用 `--scope-type Program` 或 `--scope-type FunctionBlock` 限定范围根。已有确切 ID 或完整路径就直接复用。只查全部 Program 时先 `find --type Program` 收齐 ID，再按 ID 分批查。明确要求整个 OEM 时才用 `--all`。
+- 同一范围和匹配方式的多个关键词一次传入，按任一命中。完整标识符加 `--whole-word`，如 `启动` 命中 `轴.启动[0]`，排除 `电机启动`。ST 同行要区分代码 `code`、注释和字符串。梯形图的 `field` 也可能是变量引用，需核对元素及参数路径。读写、调用和实例归属还需上下文证据。
+- 同一工程有多项独立需求时，优先用 `batch` 一次查询。通过标准输入传 UTF-8 JSON，例如 `[["var","uint1","--scope","Main","--name-only"],["text","uint1","--scope","Main","--whole-word"]]`。按顺序核对 `results[]`，整批超限从 `coverage.next_request` 续查。后项依赖前项的候选时分步执行。
 - 任务顺序看显式字段，不能按对象树排序推断。梯形图草图仅代表坐标，不能证明连线。Holder 和编译信息不能作为正文。
 
 ## 何时继续
 
 读 JSON 的 `status`、`matches`、`evidence` 和 `coverage`，退出码 2 也可能有可用结果。
 
-- `complete` 且覆盖请求就停止。`not_found` 只表示已查范围无匹配。精确对象名不明时用 `find` 缩小范围，不自动扩大检索。
+- `var/text` 按 `coverage.term_summary` 逐词作答。只有 `search_complete=true` 且该词计数为零，才能说在请求范围内未找到。覆盖不全时保留已有命中，说明 `skipped` 中的缺口。`scope_not_found` 表示范围未找到，先用 `find` 核实对象。
 - 遇到 `ambiguous`，对照候选的 `identity.type/path/id`。同类型仍重名时用完整路径或 ID，多 OEM 用 `--oem`。无法确定时请用户选择。
-- 遇到 `partial`，先看 `coverage.skipped`。分页按 `next_offset` 续传 `--offset`，值为 null 就停止翻页。查全部时核对 `total_matches` 和各记录的 `identity.type`，避免漏掉排在声明之后的正文。
+- 证据满足请求就停止。需要其余结果时按 `coverage.next_offset` 续传 `--offset`，值为 null 就停止翻页。`total_matches` 保留全部归属，载荷去重数看 `unique_source_records`。长行命中可先看 `data.excerpt`。
 - 单条 `data.truncated` 时按 `recommended_chars` 调大 `--chars`，优先用程序体 ID 定向补取。值为 null 时按成员和位置复核。ST 原文取 `data.text`，核对长度、换行和所有并列正文。命中位置超限看 `occurrences_truncated`，调大字符数无法补齐位置。
 - 区分已确认空内容、未配置、库引用、加密、私有格式、缺件与读取失败。无法核实的字段标未知；NRBF 仅识别签名与元数据。见 [查询与回退](references/zip-query-paths.md)、[对象归属](references/omron-smc2-structure.md)、[载荷字段](references/smc2-format.md)，仅在对应问题需要时读取。
 

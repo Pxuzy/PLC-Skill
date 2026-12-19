@@ -57,6 +57,27 @@ class BatchTests(unittest.TestCase):
                          ["ambiguous", "error", "error", "error", "error", "error", "partial", "complete"])
         self.assertEqual(batch["results"][-1], self.invoke("list"))
 
+    def test_invalid_search_options_give_safe_guidance_and_allow_later_queries(self):
+        invalid = "fixture/" + self.archive.name
+        jobs = [["var", "xSample", "--all", "--type", "Program"],
+                ["text", "xSample", "--all", "--type", invalid],
+                ["text", "xSample", "--all", "--name-only"],
+                ["find", "--unknown=" + invalid]]
+        failed = self.invoke("batch", stdin=json.dumps(jobs).encode(), code=2)
+        self.assertEqual(failed["status"], "error")
+        self.assertEqual(failed["coverage"]["opened"], 0)
+        self.assertEqual([r["status"] for r in failed["results"]], ["error"] * len(jobs))
+        for result, role in zip(failed["results"], ("Variables", "PouBody")):
+            self.assertIn(role, result["error"])
+            self.assertIn("--scope-type", result["error"])
+        self.assertIn("--name-only", failed["results"][2]["error"])
+        self.assertIn("var", failed["results"][2]["error"])
+
+        valid = ["var", "xSample", "--scope", "Main", "--scope-type", "Program", "--name-only"]
+        mixed = self.invoke("batch", stdin=json.dumps(jobs + [valid]).encode(), code=2)
+        self.assertEqual(mixed["status"], "partial")
+        self.assertEqual(mixed["results"], failed["results"] + [self.invoke(*valid)])
+
     def test_switching_oems_preserves_the_selected_tree(self):
         with ZipFile(self.archive, "a") as archive:
             archive.writestr("other/core.oem", f'<Entity name="Main" type="Program" id="{uid(40)}"/>')
