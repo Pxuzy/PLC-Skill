@@ -36,7 +36,7 @@ def analyze_segment(row: dict) -> dict:
         return _reject("缺少有效的 CLs 或 VLs")
     if len(cells) + len(lines) > _MAX_ITEMS:
         return _reject("段超出候选分析上限")
-    if row.keys() - {"CLs", "VLs", "LRI", "RRI", "CMT", "location", "segment"}:
+    if row.keys() - {"CLs", "VLs", "LRI", "RRI", "CMT"}:
         return _reject("存在未识别的段字段")
     for name in ("LRI", "RRI"):
         if name in row and (type(row[name]) is not int or row[name] < 0):

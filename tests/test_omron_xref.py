@@ -11,6 +11,7 @@ from test_omron_query import SCRIPT, fixture, uid
 
 sys.path.insert(0, str(SCRIPT.parent))
 from smc2_query import Query, arguments
+from smc2_xref import ladder_context
 
 
 class XrefTests(unittest.TestCase):
@@ -28,6 +29,83 @@ class XrefTests(unittest.TestCase):
         out = Query(arguments(argv)).run()
         self.assertNotIn(self.archive.name, json.dumps(out))
         return out
+
+    def ladder_hits(self, segment, *flags):
+        self.data[f"s/{uid(4)}.xml"] = json.dumps(segment)
+        out = self.run_xref("--scope", "Main", *flags, term="Needle")
+        self.assertEqual(out["coverage"]["binding"], "unverified")
+        return [m["data"] for m in out["references"]["matches"]]
+
+    def test_literal_path_does_not_borrow_contact_context(self):
+        literal, = self.ladder_hits({"CLs": [{"__type": "LD", "Var": "Other"}],
+                                    "CLs[0].Var": "Needle"}, "--full")
+        self.assertEqual(literal["occurrences"][0]["role"], "field")
+        self.assertNotIn("context", literal)
+        self.assertEqual(literal["field_path"], ["CLs[0].Var"])
+        self.assertEqual(literal["field"], '["CLs[0].Var"]')
+
+    def test_real_coil_and_literal_key_have_distinct_locations(self):
+        coil, literal = self.ladder_hits({"CLs": [{"__type": "ST", "Var": "Needle"}],
+                                         "CLs[0].Var": "Needle"})
+        self.assertNotEqual(coil["location"], literal["location"])
+        self.assertEqual(coil["field"], "CLs[0].Var")
+        self.assertEqual(coil["field_path"], ["CLs", 0, "Var"])
+        self.assertEqual(coil["occurrences"][0]["role"], "coil")
+        self.assertEqual(literal["occurrences"][0]["role"], "field")
+
+    def test_literal_pin_keys_do_not_inherit_direction_or_instance(self):
+        segment = {"CLs": [{"__type": "FB", "Name": "Timer", "Var": "Instance",
+                            "Out": [{"Arg": "Q", "Var": "Needle"}],
+                            "Out[0].Var": "Needle", "Out[0]": {"Var": "Needle"}}],
+                   "CLs[0].Out[0].Var": "Needle"}
+        pin, *literals = self.ladder_hits(segment)
+        self.assertEqual(pin["field_path"], ["CLs", 0, "Out", 0, "Var"])
+        self.assertEqual(pin["occurrences"][0]["role"], "output_pin")
+        self.assertEqual(len({row["location"] for row in [pin, *literals]}), 4)
+        for row in literals:
+            self.assertNotIn("context", row)
+            self.assertEqual(row["occurrences"][0]["role"], "field")
+
+    def test_string_zero_in_pin_object_is_not_an_array_index(self):
+        fake, real = self.ladder_hits({"CLs": [
+            {"__type": "FB", "In": {"0": {"Var": "Needle"}}},
+            {"__type": "F", "In": [{"Var": "Needle"}]}]})
+        self.assertEqual(fake["field_path"], ["CLs", 0, "In", "0", "Var"])
+        self.assertEqual(fake["occurrences"][0]["role"], "field")
+        self.assertEqual(real["field_path"], ["CLs", 1, "In", 0, "Var"])
+        self.assertEqual(real["occurrences"][0]["role"], "input_pin")
+
+    def test_context_only_accepts_real_nonnegative_indices(self):
+        segment = {"CLs": [{"__type": "FB", "Var": "Timer", "In": [{"Var": "Needle"}]}]}
+        self.assertEqual(ladder_context(segment, ("CLs", 0, "Var"))["element"], "FB")
+        self.assertEqual(ladder_context(segment, ["CLs", 0, "In", 0, "Var"])["direction"], "In")
+        for index in ("0", False, -1, 0.0, 1):
+            with self.subTest(index=index):
+                self.assertFalse(ladder_context(segment, ["CLs", index, "Var"]))
+                self.assertFalse(ladder_context(segment, ["CLs", 0, "In", index, "Var"]))
+        self.assertFalse(ladder_context(segment, "CLs[0].Var"))
+
+    def test_special_key_locations_round_trip_without_flattening(self):
+        segment = {"CLs": [], "a.b": "Needle", "a": {"b": "Needle"},
+                   "a[0]": "Needle", "quoted\".\n[0]\\": {"": "Needle"}}
+        hits = self.ladder_hits(segment)
+        self.assertEqual(len({row["location"] for row in hits}), 4)
+        for row in hits:
+            value = segment
+            for part in row["field_path"]:
+                value = value[part]
+            self.assertEqual(value, row["text"])
+            self.assertNotIn("\n", row["location"])
+
+    def test_only_top_level_cmt_counts_as_segment_comment(self):
+        rows = self.ladder_hits({"CLs": [], "CMT": "Needle", "": {"CMT": "Needle"}})
+        self.assertEqual([r["occurrences"][0]["role"] for r in rows], ["comment", "field"])
+
+    def test_clipped_hit_keeps_its_structural_path(self):
+        row, = self.ladder_hits({"CLs": [{"__type": "LD", "Var": "Needle"}]}, "--chars", "2")
+        self.assertTrue(row["truncated"])
+        self.assertEqual(row["field_path"], ["CLs", 0, "Var"])
+        self.assertEqual(row["occurrences"][0]["role"], "field")
 
     def test_scoped_hits_include_independent_declarations_and_references(self):
         out = self.run_xref("--scope", "Main", term="XSAMPLE")

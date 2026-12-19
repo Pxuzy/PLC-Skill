@@ -4,34 +4,44 @@ from collections import Counter
 import re
 
 
-# Only generated field paths can identify a source operand; a label is not a use.
-_FIELD = re.compile(r"CLs\[([0-9]{1,6})\](?:\.(In|Out)\[([0-9]{1,6})\])?\.Var")
 _ASSIGN = re.compile(r"(\w+)\s*:=")
 _OPERAND = re.compile(r"\s*(\w+)(?:\[\d+\])*\s*")
 
 
-def ladder_context(row, field):
-    """Called while search_rows still has the containing segment in memory."""
-    found = _FIELD.fullmatch(field)
-    if not found or int(found[1]) >= len(row["CLs"]):
+def _array_item(items, index):
+    if isinstance(items, list) and type(index) is int and 0 <= index < len(items):
+        item = items[index]
+        if isinstance(item, dict):
+            return item
+    return {}
+
+
+def ladder_context(row, path):
+    """Use the actual sequence of keys and indices, never the display path."""
+    if (not isinstance(path, (tuple, list)) or len(path) not in (3, 5)
+            or path[0] != "CLs" or path[-1] != "Var"):
         return {}
-    node = row["CLs"][int(found[1])]
+    node = _array_item(row.get("CLs"), path[1])
     typ = node.get("__type")
-    if typ not in ("FB", "F", "LD", "ST") or (found[2] and typ not in ("FB", "F")):
+    if typ not in ("FB", "F", "LD", "ST"):
         return {}
     context = {"element": typ}
     if typ in ("FB", "F"):
         context["name"] = node.get("Name")
     if typ == "FB":
         context["instance"] = node.get("Var")
-    if found[2]:
-        pins, index = node.get(found[2]), int(found[3])
-        if not isinstance(pins, list) or index >= len(pins) or not isinstance(pins[index], dict):
+    if len(path) == 5:
+        direction = path[2]
+        if typ not in ("FB", "F") or direction not in ("In", "Out"):
             return {}
-        pin = pins[index]
-        context.update(direction=found[2], pin=pin.get("Arg"))
+        pin = _array_item(node.get(direction), path[3])
+        if not isinstance(pin.get("Var"), str):
+            return {}
+        context.update(direction=direction, pin=pin.get("Arg"))
         if isinstance(pin.get("IO"), bool):
             context["io"] = pin["IO"]
+    elif not isinstance(node.get("Var"), str):
+        return {}
     # Don't duplicate arbitrary untrusted JSON or an entire long field per hit.
     for key, value in tuple(context.items()):
         if key != "io" and (not isinstance(value, str) or len(value) > 256):
@@ -56,7 +66,7 @@ def _role(data, hit):
         return "code"
     if kind != "field":
         return kind
-    if data["field"] == "CMT":
+    if data.get("field_path") == ["CMT"]:
         return "comment"
     ctx = data.get("context", {})
     if ctx.get("direction"):

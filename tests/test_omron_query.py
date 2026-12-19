@@ -446,6 +446,27 @@ class QueryTests(unittest.TestCase):
         self.assertEqual(cov["skipped"][0]["code"], "partial_parse")
         self.assertEqual(cov["term_summary"], [{"term": "xSample", "records": 1}, {"term": "absent", "records": 0}])
 
+    def test_damaged_declaration_cannot_prove_absence_or_hide_valid_neighbors(self):
+        member = f"s/{uid(2)}.xml"
+        for good in ("", "++D=BOOL\tN=Real\n"):
+            self.data[member] = "[SLWD]\n+GN=VAR\n" + good + "+D=BOOL\tN=Faint"
+            for job in (("var", "Faint", "--scope", "Main", "--name-only"),
+                        ("get", uid(2)), ("get", "--all", "--part", "variables")):
+                result = self.run_query(*job, "--full")
+                cov = result["coverage"]
+                self.assertEqual(result["status"], "partial")
+                self.assertFalse(cov["result_complete"])
+                if "search_complete" in cov:
+                    self.assertFalse(cov["search_complete"])
+                    self.assertEqual(cov["partial_targets"] + cov["unread_targets"], 1)
+                    self.assertEqual(cov["empty_targets"], 0)
+                gap, = [g for g in cov["skipped"] if g["member"] == member]
+                self.assertEqual((gap["code"], gap["location"]),
+                                 ("malformed_declaration", "L4" if good else "L3"))
+                self.assertNotIn("Faint", gap["reason"])
+                self.assertEqual([m["data"]["N"] for m in result["matches"]],
+                                 ["Real"] if good and job[0] == "get" else [])
+
     def test_every_bad_segment_is_disclosed_or_explicitly_counted_as_omitted(self):
         member = f"s/{uid(4)}.xml"
         self.data[member] = '{"CLs":[]}' + '{"CLs":1}' * 45 + '{"CLs":[]}'
@@ -454,7 +475,7 @@ class QueryTests(unittest.TestCase):
             cov = out["coverage"]
             self.assertEqual(out["status"], "partial")
             self.assertFalse(cov["result_complete"])
-            self.assertEqual([m["data"]["segment"] for m in out["matches"]], [1, 47])
+            self.assertEqual([m["segment"] for m in out["matches"]], [1, 47])
             self.assertEqual(cov["issues"]["partial"], 45)
             self.assertEqual(cov["skipped_truncated"], count != 45)
             self.assertEqual(len(cov["skipped"]), count)
@@ -496,8 +517,43 @@ class QueryTests(unittest.TestCase):
         self.assertEqual(result["status"], "partial")
         self.assertEqual(result["coverage"]["total_matches"], 2)
         result = self.run_query("draw", uid(4), "--segment", "1")
-        self.assertIn("sketch", result["matches"][0]["data"])
+        self.assertIn("sketch", result["matches"][0]["drawing"])
+        self.assertNotIn("sketch", result["matches"][0]["data"])
         self.assertEqual(self.run_query("ladder", uid(4), "--segment", "99")["status"], "not_found")
+
+    def test_ladder_source_keys_cannot_replace_metadata_or_derived_results(self):
+        raw = {"CLs": [{"__type": "LD", "Var": "Start", "X": 0, "Y": 0},
+                       {"__type": "ST", "Var": "Run", "X": 1, "Y": 0}],
+               "location": "sourceLocation", "segment": 1, "data": {"extra": True},
+               "drawing": {"sketch": "original"}, "logic": {"status": "confirmed"},
+               "sketch": "original", "topology": "verified", "truncated": True}
+        prefix, payload = '{"CLs":[]}\n', json.dumps(raw)
+        self.data[f"s/{uid(4)}.xml"] = prefix + payload
+        for job in (("get", uid(4)), ("ladder", uid(4), "--segment", "2"),
+                    ("draw", uid(4), "--segment", "2", "--logic")):
+            result = self.run_query(*job, "--full")
+            self.assertTrue(result["coverage"]["result_complete"])
+            hit = result["matches"][-1]
+            self.assertEqual(hit["segment"], 2)
+            self.assertEqual(hit["location"], f"segment[2] chars[{len(prefix)}:{len(prefix + payload)}]")
+            self.assertEqual(hit["data"], raw)
+            self.assertFalse(hit["data_truncated"])
+            if job[0] == "draw":
+                self.assertEqual(hit["drawing"]["topology"], "unverified")
+                self.assertIn("LD:Start", hit["drawing"]["sketch"])
+                self.assertEqual(hit["logic"]["status"], "unverified")
+            else:
+                self.assertNotIn("drawing", hit)
+                self.assertNotIn("logic", hit)
+        result = self.run_query("get", uid(4), "--field", "chars[")
+        self.assertEqual(result["matches"], [])
+
+    def test_native_location_and_segment_are_searchable_but_generated_offsets_are_not(self):
+        raw = {"CLs": [], "location": "Native", "segment": "Native"}
+        self.data[f"s/{uid(4)}.xml"] = json.dumps(raw)
+        hits = self.run_query("text", "Native", "chars", "StructuredTextModel", "--scope", "Main")
+        self.assertEqual([m["data"]["field_path"] for m in hits["matches"]], [["location"], ["segment"]])
+        self.assertTrue(all(m["segment"] == 1 for m in hits["matches"]))
 
     def test_full_single_pass_preserves_original_segments_and_logic_is_separate(self):
         row = {"CLs": [{"__type": "LD", "Var": "Input"}, {"__type": "ST", "Var": "Run", "X": 1}],
@@ -514,9 +570,8 @@ class QueryTests(unittest.TestCase):
         self.assertEqual((cov["returned"], cov["opened"], cov["truncated_records"]), (507, 2, 0))
         self.assertEqual(cov["logic"], {"candidate": 506, "unverified": 1})
         for number, (expected, match) in enumerate(zip(source, out["matches"]), 1):
-            data = match["data"]
-            self.assertEqual(data["segment"], number)
-            self.assertTrue({k: v for k, v in data.items() if k not in ("location", "segment")} == expected)
+            self.assertEqual(match["segment"], number)
+            self.assertTrue(match["data"] == expected)
         self.assertEqual(out["matches"][0]["logic"]["expression"], "Run := Input;")
         self.assertIsNone(out["matches"][-1]["logic"]["expression"])
 
@@ -623,13 +678,18 @@ class QueryTests(unittest.TestCase):
         result = self.run_query("get", "Main", "--part", "variables")
         self.assertEqual(result["status"], "ambiguous")
         self.assertEqual(result["coverage"]["opened"], 1)
+        self.assertCountEqual(result["coverage"]["skipped"][0]["candidates"]["members"],
+                              [f"s/{uid(2)}.xml", f"s/{uid(4)}.xml"])
 
     def test_only_preview_is_clipped(self):
         result = self.run_query("get", uid(4), "--chars", "20")
         self.assertEqual(result["status"], "partial")
         self.assertTrue(result["matches"][0]["data"]["truncated"])
+        self.assertTrue(result["matches"][0]["data_truncated"])
+        self.assertEqual(result["matches"][0]["segment"], 1)
+        self.assertTrue(result["matches"][0]["location"].startswith("segment[1] chars["))
         result = self.run_query("get", uid(4), "--offset", "1")
-        self.assertEqual(result["matches"][0]["data"]["segment"], 2)
+        self.assertEqual(result["matches"][0]["segment"], 2)
         self.assertEqual(result["status"], "partial")
         self.assertFalse(result["coverage"]["has_more"])
         self.assertEqual(result["coverage"]["truncated_records"], 0)

@@ -31,6 +31,7 @@ python -B -S -X utf8 scripts/smc2_query.py "demo.smc2" config "drive1.param" --f
 - `--scope Main --scope-type Program` 先从程序中选出唯一的 Main，排除同名的任务关联对象。`--type` 再筛选范围内的目标，如 `find --type PouBody`。查声明或用法时省略 `--type`，脚本自行选择 Variables 或 PouBody。直接取程序用 `get Main --type Program`。
 - `var` 只接受 `--type Variables`，`text` 只接受 `--type PouBody`，类型名忽略大小写。两者传 `--type Program` 会报参数错误。若只查所有 Program，先 `find --type Program` 翻页收齐 ID，再逐个用 `--scope <ID>` 组批。直接换成 `--all` 会扩大范围。
 - 同类型重名时核对父路径并复用完整路径或 ID。GUID 前缀最短 8 字符，须唯一。重复 ID、同角色多路径、显式引用冲突要返回缺口。
+- 同一对象对应多个候选文件时，不打开候选载荷，不计入 `matches`。看 `coverage.skipped[].candidates`：`total` 为候选总数，`members` 为实际列出的成员路径，`returned`、`omitted` 为列出数、遗漏数。默认最多列 3 项；有省略时 `truncated` 与 `coverage.skipped_truncated` 均为真。先加 `--full`；仍受明细预算限制时用 `members "<GUID>" --full` 核对目录，再确认 OEM 归属。目录查询会跨 OEM，不能直接把所有同名项算作候选。只有扩展名足以消歧时才用 `get 目标 --ext xml`。
 
 ## 查程序或声明
 
@@ -57,9 +58,13 @@ python -B -S -X utf8 scripts/smc2_query.py "demo.smc2" config "drive1.param" --f
 
 `references.matches[].data.occurrences[].role` 区分代码、注释、字符串、简单赋值左侧候选（`assignment_candidate`）、触点、线圈、实例、引脚和其他字段。结合 `data.context` 与原始字段复核。`coverage.returned_roles` 仅统计本次返回的位置，不是去重变量数。`binding=unverified`：同名、结构体成员、外部声明、实参及引脚方向都不足以证明实际绑定或运行时读写。
 
+`text` 和 `xref` 的正文命中按 `data.field_path` 逐级回查，字符串是原始键，整数是从 0 起的数组下标。`data.field` 用于显示。例如，`["CLs", 0, "Var"]` 显示为 `CLs[0].Var`，而 `["CLs[0].Var"]` 表示一个完整的字面键，不能赋予触点或线圈角色。仅 `CLs` 中真实 `IST` 元素的字符串 `TXT` 按内嵌 ST 分类。
+
 ### 梯形图
 
-`draw` 的坐标草图只保留有 X/Y 的元素，横线写作 `---`，竖线写作 `|`。草图最多显示 8 列、16 行，每种数组最多检查前 80 个元素，省略项由草图末尾说明。原始记录仍按页输出。真实连接须结合原始图元和可靠参照核验。
+`get`、`ladder` 和 `draw` 返回的每一段都用 `matches[].segment` 标记实际段序，`matches[].location` 给出段号和解码后的字符区间（从 0 起、左闭右开）。当 `data_truncated=false` 时，`data` 是解析后的完整原段对象，不增删同名字段。旧版调用方请将 `data.segment`、`data.location` 改读上述同级字段，`data.sketch`、`data.topology` 改读 `drawing.sketch`、`drawing.topology`。
+
+`draw` 的 `matches[].drawing.sketch` 只保留有 X/Y 的元素，横线写作 `---`，竖线写作 `|`。草图最多显示 8 列、16 行，每种数组最多检查前 80 个元素，省略项由草图末尾说明。`drawing.topology=unverified`，真实连接须结合原始图元和可靠参照核验。
 
 `ladder` 或 `draw` 加 `--logic` 时，派生结果放在 `matches[].logic`，不从原文同名字段取值。`coverage.logic` 分列所选段的状态数量。`candidate` 返回候选表达式、假设、缺失坐标及边到原始图元的映射；`unverified` 返回原因，`expression=null`。两种状态的 `topology` 均为 `unverified`。需要原始数据时以 `ladder --full` 的 `data` 为准，不把候选式当成源代码。
 
@@ -109,7 +114,8 @@ python -B -S -X utf8 scripts/smc2_query.py "demo.smc2" batch
 
 - `scope_not_found` 表示范围未解析，状态为 `not_found`，尚未查正文或声明。范围存在但目标为零时为 `partial`，见 `no_target_role`。
 - `missing_body`、`missing_variables` 表示缺少角色，`missing_member` 表示有角色但缺少对应文件。`read_failed`、`parse_failed`、`partial_parse` 分别指读取失败、未能解析、部分解析。按 `skipped` 核实对象和原因，已找到的记录仍可用。
-- 同一成员的多个异常逐项计入 `issues`，不能按异常数推算文件数。`skipped_truncated=true` 表示缺口列表或原因被截短；单条原因超过 500 字符时标 `reason_truncated=true`。优先用 `--full` 取明细，仍有限制时按对象拆查或根据成员和位置复核，不把预览当完整清单。
+- `malformed_declaration` 表示 SLWD 声明格式异常。按 `skipped[].member` 和 `location` 回查原行，保留可读的相邻声明。即使没有可用声明，也不能把损坏表视为已确认空表或据此排除某个变量。
+- 同一成员的多个异常逐项计入 `issues`，不能按异常数推算文件数。`skipped_truncated=true` 表示缺口列表、候选名单或原因被截短；单条原因超过 500 字符时标 `reason_truncated=true`。优先用 `--full` 取明细，仍有限制时按对象拆查或根据成员和位置复核，不把预览当完整清单。
 - 所有目标都确认为空才返回 `empty`。空内容与正常内容混合且已查完时，有命中为 `complete`，零命中为 `not_found`。空变量表无法证明正文为空，空 ST 也无法证明变量表为空。加密、库引用和无法确认的内容需单独说明。
 
 ## 取完整记录与本地导出
@@ -125,7 +131,7 @@ python -B -S -X utf8 scripts/smc2_query.py "demo.smc2" batch
 - 默认每页 40 条，`--limit` 范围 1 至 500。`coverage.has_more` 为真时按 `coverage.next_offset` 续传 `--offset`，值为 null 时停止翻页。非首页仍可能标 `partial`。合并各页后核对总数和缺口，`both` 按 `matches[].identity.type` 区分声明和正文。分页只减少返回量，不保证减少扫描量。
 - `coverage.truncated_records` 统计本页内容截断条数。ST 和检索行的完整内容与前缀都在 `data.text`，`total_characters` 和 `returned_characters` 按解码后的原文计数。其他结构化记录超过上限时才返回 `data.preview`，此时按序列化 JSON 计数。
 - `text` 的首个未完整显示的命中另带 `data.excerpt`。其中 `text` 最多 160 个原文字符，`start_column` 和 `hit_column` 分别是摘录和命中在原行的起始列，均从 1 算起。`term_truncated=true` 时关键词本身也未显示完整。
-- 单条 `data.truncated` 为真时，按 `data.recommended_chars` 调大 `--chars`（默认 3000，上限 500000）。例如用 `get "<程序体ID>" --part body --chars 44164` 补取，核对原成员及记录位置。建议值为 null 时须按成员和位置另行复核。预览不能当成全文。
+- 梯形图整段用 `matches[].data_truncated` 判断截断，不能用原段中可能存在的 `truncated` 键。其他记录看 `data.truncated`。截断时按 `data.recommended_chars` 调大 `--chars`（默认 3000，上限 500000）。例如用 `get "<程序体ID>" --part body --chars 44164` 补取，核对原成员及记录位置。建议值为 null 时须按成员和位置另行复核。预览不能当成全文。
 - 单行最多列 1024 个命中位置。`data.occurrences_truncated` 为真时按原行核对其余位置，调大 `--chars` 只会补齐行文本。还要独立检查 `coverage.skipped` 中的读取或解析缺口。
 - 脚本在同一进程缓存已读成员。分页重启进程会重读索引。目录最多 5000 项，ZIP 和声明展开总量各限 512 MiB，单项声明限 256 MiB，单次读取限 32 MiB，OEM 限 8 MiB，累计缓存限 128 MiB。仅支持 Stored 和 Deflate。遇到损坏、危险路径、重名路径、链接或预算不足，停止相应读取并保留错误证据。
 - 退出码 0 对应 `complete`、`not_found` 或已确认的 `empty`。退出码 2 可能带有可用的部分结果，需读取 JSON 的 `status` 和 `coverage`。参数错误查看标准错误。只复述真实执行的结果。

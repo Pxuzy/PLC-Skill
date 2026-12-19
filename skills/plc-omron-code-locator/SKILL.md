@@ -37,19 +37,19 @@ python -B -S -X utf8 scripts/smc2_query.py "sample.smc2" get "Main" --type Progr
 | 归档成员、大小 | `members ".oem"` 只查目录；要求完整清点时用 `members --full`，`listed` 仅表示已列出 |
 
 - `var/text` 省略 `--type`。已知程序或功能块时用 `--scope-type Program` 或 `--scope-type FunctionBlock` 限定范围根。已有确切 ID 或完整路径就直接复用。只查全部 Program 时先 `find --type Program` 收齐 ID，再按 ID 分批查。明确要求整个 OEM 时才用 `--all`。
-- 同一范围和匹配方式的多个关键词一次传入，按任一命中。完整标识符加 `--whole-word`，如 `启动` 命中 `轴.启动[0]`，排除 `电机启动`。ST 同行要区分代码 `code`、注释和字符串。梯形图的 `field` 也可能是变量引用，需核对元素及参数路径。读写、调用和实例归属还需上下文证据。
+- 同一范围和匹配方式的多个关键词一次传入，按任一命中。完整标识符加 `--whole-word`，如 `启动` 命中 `轴.启动[0]`，排除 `电机启动`。ST 同行要区分代码 `code`、注释和字符串。梯形图按 `data.field_path` 回查实际图元及引脚；字段名看似触点路径，不代表它是触点。读写、调用和实例归属还需上下文证据。
 - 同一工程有多项独立需求时，优先用 `batch` 一次查询。通过标准输入传 UTF-8 JSON，例如 `[["var","uint1","--scope","Main","--name-only"],["text","uint1","--scope","Main","--whole-word"]]`。按顺序核对 `results[]`，整批超限从 `coverage.next_request` 续查。后项依赖前项的候选时分步执行。
-- 任务顺序看显式字段，不能按对象树排序推断。Holder 和编译信息不能作为正文。梯形图以 `matches[].data` 为原始证据，草图只表示坐标。`matches[].logic` 中的 `candidate` 须连同假设标为候选，`unverified` 只报原始字段和原因；两者都不证明实际接线或执行效果。
+- 任务顺序看显式字段，不能按对象树排序推断。Holder 和编译信息不能作为正文。梯形图整段取 `matches[].data`，段号、位置看同级的 `segment`、`location`，`drawing.sketch` 只表示坐标。`logic` 中的 `candidate` 须连同假设标为候选，`unverified` 只报原始字段和原因；两者都不证明实际接线或执行效果。
 
 ## 何时继续
 
 读 JSON 的 `status`、`matches`、`evidence` 和 `coverage`，退出码 2 也可能有可用结果。`xref` 的两个子结果分别检查。
 
 - `var/text` 按 `coverage.term_summary` 逐词作答。只有 `search_complete=true` 且该词计数为零，才能说在请求范围内未找到。覆盖不全时保留已有命中，说明 `skipped` 中的缺口。`scope_not_found` 表示范围未找到，先用 `find` 核实对象。
-- 遇到 `ambiguous`，对照候选的 `identity.type/path/id`。同类型仍重名时用完整路径或 ID，多 OEM 用 `--oem`。无法确定时请用户选择。
+- 遇到 `ambiguous`，对照 `identity.type/path/id`。对象重名用完整路径或 ID，多 OEM 用 `--oem`。同 ID 多成员看 `coverage.skipped[].candidates`，省略项用 `--full` 补查，不自行选第一项。`malformed_declaration` 表示声明损坏或存疑，按成员和行号报缺口，不补写声明。
 - `search_complete` 表示已搜完目标来源，`result_complete` 表示本次请求范围的结果是否取齐，不表示逻辑已经验证。即使使用 `--full` 也要检查缺口。需要其余记录时按 `coverage.next_offset` 续传 `--offset`，值为 null 就停止翻页；若 `output_limited` 仍为真，改按程序体或成员缩小范围。`total_matches` 保留全部归属，载荷去重数看 `unique_source_records`。
 - 只有要求全工程清点时才按成员对账，分开报告仅列出、已解析、确认空和未完整读取。遇到 `skipped_truncated` 或 `evidence_truncated` 要说明明细不全，按需缩小范围补查。不能用目录数量、返回条数或候选逻辑数量表示解析正确率。
-- 单条 `data.truncated` 时按 `recommended_chars` 调大 `--chars`，优先用程序体 ID 定向补取。值为 null 时按成员和位置复核。ST 原文取 `data.text`，核对长度、换行和所有并列正文。命中位置超限看 `occurrences_truncated`，调大字符数无法补齐位置。
+- 判断单条截断：梯形图整段看 `matches[].data_truncated`，其他记录看 `data.truncated`。按 `data.recommended_chars` 调大 `--chars`，优先用程序体 ID 补取。值为 null 时按成员和位置复核。ST 原文取 `data.text`，核对长度、换行和所有并列正文。命中位置超限看 `occurrences_truncated`，调大字符数无法补齐位置。
 - 区分已确认空内容、未配置、库引用、加密、私有格式、缺件与读取失败。无法核实的字段标未知；NRBF 仅识别签名与元数据。见 [查询与回退](references/zip-query-paths.md)、[对象归属](references/omron-smc2-structure.md)、[载荷字段](references/smc2-format.md)，仅在对应问题需要时读取。
 
 ## 交付边界

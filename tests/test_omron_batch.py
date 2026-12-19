@@ -49,6 +49,42 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(before, self.archive.read_bytes())
         self.assertEqual(list(self.archive.parent.iterdir()), [self.archive])
 
+    def test_raw_ladder_and_derived_outputs_agree_in_batch_direct_and_export(self):
+        source = {"CLs": [{"__type": "LD", "Var": "Real", "X": 0, "Y": 0}],
+                  "CLs[0].Var": "Other", "location": "native", "segment": 88,
+                  "sketch": "native", "topology": "native", "CMT": "说明" * 3000}
+        self.data[f"s/{uid(4)}.xml"] = json.dumps(source, ensure_ascii=False)
+        with ZipFile(self.archive, "w") as archive:
+            for name, data in self.data.items():
+                archive.writestr(name, data)
+        jobs = [["draw", uid(4), "--logic", "--full"], ["get", uid(4), "--full"],
+                ["text", "Other", "--scope", uid(4), "--full"]]
+        result = self.invoke("batch", stdin=json.dumps(jobs).encode())
+        self.assertEqual(result["coverage"]["opened"], 2)
+        self.assertEqual(result["results"], [self.invoke(*job) for job in jobs])
+        draw, get, text = result["results"]
+        for out in (draw, get):
+            self.assertEqual(out["matches"][0]["segment"], 1)
+            self.assertEqual(out["matches"][0]["data"], source)
+        self.assertEqual(text["matches"][0]["data"]["field_path"], ["CLs[0].Var"])
+        target = self.archive.parent / "local.json"
+        summary = self.invoke(*jobs[0], "--export", str(target))
+        self.assertEqual(summary["sha256"], hashlib.sha256(target.read_bytes()).hexdigest())
+        self.assertEqual(json.loads(target.read_bytes()), draw)
+
+    def test_damaged_declaration_cannot_be_cleared_by_successful_xref_body_match(self):
+        self.data[f"s/{uid(2)}.xml"] = "[SLWD]\n+GN=VAR\n+D=BOOL\tN=xSample"
+        with ZipFile(self.archive, "w") as archive:
+            for name, data in self.data.items():
+                archive.writestr(name, data)
+        result = self.invoke("xref", "xSample", "--scope", "Main", "--full", code=2)
+        self.assertEqual(result["status"], "partial")
+        self.assertFalse(result["coverage"]["result_complete"])
+        self.assertFalse(result["coverage"]["search_complete"])
+        self.assertEqual(result["references"]["status"], "complete")
+        gap, = result["declarations"]["coverage"]["skipped"]
+        self.assertEqual((gap["location"], gap["code"]), ("L3", "malformed_declaration"))
+
     def test_scoped_lookup_opens_only_required_members_once(self):
         from smc2_query import Query, arguments
 

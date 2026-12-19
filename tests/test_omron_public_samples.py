@@ -47,7 +47,7 @@ class PublicProjectTests(unittest.TestCase):
                     start = pos
                     row, pos = decoder.raw_decode(text, pos)
                     number += 1
-                    expected[member, f"segment[{number}] chars[{start}:{pos}]"] = dict(row, segment=number)
+                    expected[member, f"segment[{number}] chars[{start}:{pos}]"] = (number, row)
             else:
                 formats[member] = "st"
                 root = ElementTree.fromstring(raw)
@@ -66,12 +66,15 @@ class PublicProjectTests(unittest.TestCase):
         self.assertEqual(len(code["matches"]), len(expected))
         for hit in code["matches"]:
             member, loc, data = hit["member"], hit["location"], hit["data"]
-            self.assertTrue((member, loc) in expected and loc == data["location"])
+            self.assertTrue((member, loc) in expected)
             self.assertTrue(hit["identity"]["id"] == Path(member).stem and hit["identity"]["path"])
             self.assertTrue(hit["format"] == formats[member])
             value = data.get("raw") if hit["format"] == "slwd" else data.get("text")
             if hit["format"] == "ladder":
-                value = {k: v for k, v in data.items() if k != "location"}
+                self.assertFalse(hit["data_truncated"])
+                value = (hit["segment"], data)
+            else:
+                self.assertTrue(loc == data["location"])
             self.assertTrue(value == expected.pop((member, loc)), "Source or location differs")
 
     def check_pair(self, name, digest, device, model, *, programs, blocks, tasks, bodies, tables,
@@ -164,6 +167,7 @@ class PublicProjectTests(unittest.TestCase):
                 "name": ("find Program0", "ambiguous", 2),
                 "rungs": ("get Program0 --type Program --part body --limit 500 --chars 50000", "complete", 487),
                 "logic": ("ladder Program0 --type Program --full --logic", "complete", 487),
+                "draw": ("draw Program0 --type Program --full", "complete", 487),
                 "all_code": ("get --all --part both --full", "complete", 1501),
                 "step": ("ladder Main_Etapas --segment 2", "complete", 1),
                 "ton_text": ("text TON --whole-word --all --limit 100", "complete", 44),
@@ -182,7 +186,12 @@ class PublicProjectTests(unittest.TestCase):
         self.assertEqual({m["type"] for m in rows["name"]}, {"Program", "NexAssociatedProgram"})
         self.assertEqual(len({m["member"] for m in rows["rungs"]}), 21)
         self.assertEqual(len(rows["rungs"]), 487)
-        self.assertTrue([m["data"] for m in rows["logic"]] == [m["data"] for m in rows["rungs"]])
+        for key, derived in (("logic", "logic"), ("draw", "drawing")):
+            for match, source in zip(rows[key], rows["rungs"]):
+                self.assertTrue({k: v for k, v in match.items() if k != derived} == source)
+                self.assertEqual(match[derived]["topology"], "unverified")
+                if key == "draw":
+                    self.assertTrue(match[derived]["sketch"])
         self.assertTrue(rows["rungs"] == [m for m in rows["all_code"] if m["format"] == "ladder"])
         for match in rows["logic"]:
             logic = match["logic"]
@@ -210,6 +219,13 @@ class PublicProjectTests(unittest.TestCase):
             self.assertEqual([c["Var"] for c in rows[key][0]["data"]["CLs"]], [source, "Botao_START"])
         self.assertEqual(rows["timer"][0]["data"]["D"], "TON")
         self.assertCountEqual([m["data"]["field"] for m in rows["mentions"]], ["CLs[1].Var", "CMT"])
+        segments = {(m["member"], m["segment"]): m["data"] for m in rows["rungs"]}
+        for hit in rows["uses"] + rows["mentions"] + rows["ton_text"]:
+            if hit["format"] == "ladder":
+                value = segments[hit["member"], hit["segment"]]
+                for component in hit["data"]["field_path"]:
+                    value = value[component]
+                self.assertTrue(hit["data"]["text"] in value.splitlines())
         call = rows["call"][0]["data"]["CLs"][1]
         self.assertEqual((call["Name"], call["Var"]), ("TON", "Teste"))
 

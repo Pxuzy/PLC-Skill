@@ -186,6 +186,16 @@ def _xml_payload(root, kind):
 
 
 _SLWD_FIELD = re.compile(r"\b(?:D|GN|N|G|Com|AT|IV|RO|Const|Ord|A|NTP)=", re.ASCII)
+_SLWD_SUSPECT = re.compile(r"(?:\++\s*[DN]\b|D\s*=.*\tN=)", re.ASCII | re.I)
+
+
+class DeclarationIssue(str):
+    """Keep the parser's text warning interface, without parsing prose in the CLI."""
+    def __new__(cls, location, reason, code="partial_parse"):
+        warning = super().__new__(cls, f"{location} {reason}")
+        warning.location = location
+        warning.code = code
+        return warning
 
 
 def _slwd(text):
@@ -195,7 +205,7 @@ def _slwd(text):
     i = 0
     while i < len(lines):
         if len(rows) >= 100_000 or len(issues) >= 1_000:
-            issues.append(f"L{i + 1} 起声明或异常数超限，未解析")
+            issues.append(DeclarationIssue(f"L{i + 1}", "起声明或异常数超限，未解析"))
             break
         line = lines[i].lstrip().rstrip("\r\n")
         i += 1
@@ -203,11 +213,18 @@ def _slwd(text):
             group = line[4:].split("\t", 1)[0]
             continue
         if not line.startswith("++D="):
-            if line.startswith("++") or (line and not line.startswith(("[SLWD", "/SLWD", "_", "+"))):
-                issues.append(f"L{i} 无法识别的 SLWD 声明")
+            if _SLWD_SUSPECT.match(line):
+                issues.append(DeclarationIssue(f"L{i}", "疑似损坏的 SLWD 声明，未按有效声明读取",
+                                               "malformed_declaration"))
+            elif line.startswith("++") or (line and not line.startswith(("[SLWD", "/SLWD", "_", "+"))):
+                issues.append(DeclarationIssue(f"L{i}", "无法识别的 SLWD 声明", "malformed_declaration"))
             continue
         start = i
-        while i < len(lines) and not lines[i].lstrip().startswith("+"):
+        while i < len(lines):
+            # A damaged D=... TAB N=... row must not donate fields to its neighbor.
+            next_line = lines[i].lstrip()
+            if next_line.startswith("+") or _SLWD_SUSPECT.match(next_line):
+                break
             i += 1
         location = f"L{start}" if i == start else f"L{start}-{i}"
         dtype, *columns = line[4:].split("\t")
@@ -217,21 +234,24 @@ def _slwd(text):
             # Only physical TABs can start a new column. The prefix may be comment text.
             prefix, *tail = lines[j].rstrip("\r\n").split("\t")
             if _SLWD_FIELD.search(prefix.replace("$t", " ")):
-                issues.append(f"L{j + 1} SLWD 续行疑似字段前缺少 TAB，仅保留原文")
+                issues.append(DeclarationIssue(f"L{j + 1}", "SLWD 续行疑似字段前缺少 TAB，仅保留原文"))
             for part in tail:
                 if _SLWD_FIELD.match(part):
                     columns.append(part)
                 elif part:
-                    issues.append(f"L{j + 1} SLWD 续行字段归属不明，仅保留原文")
+                    issues.append(DeclarationIssue(f"L{j + 1}", "SLWD 续行字段归属不明，仅保留原文"))
         for part in columns:
             key, sep, value = part.partition("=")
             if not sep or not key or key in row or key in ("group", "comment"):
                 if part:
-                    issues.append(f"{location} SLWD 字段缺键或重复，见原文")
+                    issues.append(DeclarationIssue(location, "SLWD 字段缺键或重复，见原文"))
             else:
                 row[key] = value
         if not dtype.strip() or not row.get("N", "").strip():
-            issues.append(f"{location} 缺少 D 或 N")
+            issues.append(DeclarationIssue(location, "缺少 D 或 N", "malformed_declaration"))
+        elif any(_SLWD_FIELD.search(value.replace("$t", " ")) for value in (dtype, row["N"])):
+            issues.append(DeclarationIssue(location, "疑似损坏的 SLWD 声明，类型或名称中疑似缺少 TAB",
+                                           "malformed_declaration"))
         # A mixed I/O group may contain explicit directions different from GN.
         row["group"] = row.get("G") or group
         row["comment"] = row.get("Com", "").replace("$t", " ")
@@ -325,9 +345,8 @@ def _ladder(text, kind):
         else:
             if any(not isinstance(c.get("__type"), str) for c in obj["CLs"]):
                 issues.append(f"{location} CLs 元素缺少有效 __type")
-            if "segment" in obj or "location" in obj:
-                issues.append(f"{location} 存在重名定位字段，使用实际段序及字符坐标")
-            rows.append({**obj, "location": location, "segment": number})
+            # Source keys are opaque, including names used by the query envelope.
+            rows.append({"data": obj, "location": location, "segment": number})
     fmt = "ladder" if rows or "Ladder" in kind or '"CLs"' in text else "unknown"
     return fmt, rows, issues
 

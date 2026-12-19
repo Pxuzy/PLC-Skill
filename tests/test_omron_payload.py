@@ -182,9 +182,9 @@ class Ladder(unittest.TestCase):
             fmt, rows, issues = parse_payload(raw, "")
             self.assertEqual(fmt, "ladder")
             self.assertEqual([s["segment"] for s in rows], [1, 3])
-            self.assertEqual(rows[0]["CLs"][0]["TXT"], code)
-            self.assertEqual(rows[1]["CLs"][0]["In"][0]["Arg"], "PT")
-            self.assertEqual(rows[1]["RRI"], 9)
+            self.assertEqual(rows[0]["data"]["CLs"][0]["TXT"], code)
+            self.assertEqual(rows[1]["data"]["CLs"][0]["In"][0]["Arg"], "PT")
+            self.assertEqual(rows[1]["data"]["RRI"], 9)
             self.assertIn("segment[2]", issues[-1])
             self.assertEqual(len(issues), 1 if payload == first else 2)
 

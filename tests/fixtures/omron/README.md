@@ -31,7 +31,7 @@ ProjetoFinal.zip
 
 | 目录（相对本页） | 固定版本的原始文件及许可 | 检查内容 | 查询对数 |
 |---|---|---|---:|
-| `work/01-Factory/` | [ProjetoFinal.smc2](https://github.com/Ballordin/AUTOMATION-Automated-Integration_Expedition-Factory/blob/e9ce945667d1ff674e6cceab5be580669aff696a/plc_programming/ProjetoFinal.smc2) · [LICENSE](https://github.com/Ballordin/AUTOMATION-Automated-Integration_Expedition-Factory/blob/e9ce945667d1ff674e6cceab5be580669aff696a/LICENSE) | 21 个梯形图正文、487 段、12 个 ST 正文，核对原始段、候选逻辑、声明与引用 | 25 |
+| `work/01-Factory/` | [ProjetoFinal.smc2](https://github.com/Ballordin/AUTOMATION-Automated-Integration_Expedition-Factory/blob/e9ce945667d1ff674e6cceab5be580669aff696a/plc_programming/ProjetoFinal.smc2) · [LICENSE](https://github.com/Ballordin/AUTOMATION-Automated-Integration_Expedition-Factory/blob/e9ce945667d1ff674e6cceab5be580669aff696a/LICENSE) | 21 个梯形图正文、487 段、12 个 ST 正文，核对原始段、草图、候选逻辑、声明与引用 | 26 |
 | `work/02-MultiTask/` | [ModeManagerLib.smc2](https://github.com/kmu2030/ModeManagerLib/blob/bd13a2fb6e323fc8de9a0f3704328e521ca3af1d/ModeManagerLib.smc2) · [LICENSE](https://github.com/kmu2030/ModeManagerLib/blob/bd13a2fb6e323fc8de9a0f3704328e521ca3af1d/LICENSE) | 3 个任务、23 条关联；225 个正文中 171 个受保护，全量查询保留完整缺口清单 | 14 |
 | `work/03-Motion/` | [Simumatik_Introduction_to_Motion_Control.smc2](https://github.com/kmu2030/Motion-control-on-Simumatik-with-Sysmac-Studio/blob/b1763ed8ad0ac13928b3166a0c34ed19a7c17bef/Simumatik_Introduction_to_Motion_Control.smc2) · [LICENSE](https://github.com/kmu2030/Motion-control-on-Simumatik-with-Sysmac-Studio/blob/b1763ed8ad0ac13928b3166a0c34ed19a7c17bef/LICENSE) | 2 个轴，核对设定、变量 AT 绑定、驱动和电机参数 | 19 |
 
@@ -46,7 +46,7 @@ python -B -X utf8 skills/plc-omron-code-locator/scripts/smc2_query.py tests/fixt
 
 第二条命令应定位到 5 条记录：`Main_Etapas` 第 1、2、11 段，以及 `Input_Fisico`、`Input_Dig` 各第 1 段。用 `var Botao_START --all --name-only` 则应区分外部声明与全局声明。
 
-三组共 58 对查询。按[五项验收标准](../../../docs/maintenance/locator-evaluation.md)独立核对归档目录、OEM 对象和原始载荷：共 1079 个非目录文件，`get --all --part both --full` 中的 2571 条声明原行、72 份 ST 正文、487 段梯形图逐条回查，并核实 171 个受保护程序体的缺口。未纳入本次正文与声明查询的文件只计清点，不计解码成功。
+三组共 59 对查询。按[五项验收标准](../../../docs/maintenance/locator-evaluation.md)独立核对归档目录、OEM 对象和原始载荷：共 1079 个非目录文件，`get --all --part both --full` 中的 2571 条声明原行、72 份 ST 正文、487 段梯形图逐条回查，并核实 171 个受保护程序体的缺口。未纳入本次正文与声明查询的文件只计清点，不计解码成功。
 
 用 `ladder Program0 --type Program --logic --full` 可取工厂样本的 487 段。146 段符合候选分析条件，341 段不推断。该计数用于检测解析行为变化，不是正确率，也不代表拓扑已经过 Sysmac Studio 核验。
 

@@ -12,7 +12,7 @@ import sys
 from uuid import UUID
 
 from smc2_index import Project
-from smc2_payload import draw_segment, parse_payload
+from smc2_payload import DeclarationIssue, draw_segment, parse_payload
 
 
 POUS = {"Program", "Function", "FunctionBlock"}
@@ -39,18 +39,58 @@ def identity(entity):
     return {k: entity[k] for k in ("id", "name", "DN", "type", "subtype", "path")}
 
 
-def fields(value, path="", st=False):
+def json_bytes(value):
+    return len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
+
+
+def candidate_summary(names, budget=None):
+    """Fit a prefix without serializing the entire (possibly very long) path list."""
+    total = len(names)
+
+    def summary(n):
+        return {"total": total, "returned": n, "omitted": total - n,
+                "truncated": n < total, "members": []}
+
+    count = min(total, 3)
+    if budget is not None:
+        count = 0
+        for n, path in enumerate(names, 1):
+            budget -= json_bytes(path) + (2 if n > 1 else 0)
+            if json_bytes(summary(n)) > budget:
+                break
+            count = n
+    return dict(summary(count), members=names[:count])
+
+
+def fields(value, path=()):
     """String leaves, with exact paths for call parameters and embedded ST."""
     if isinstance(value, str):
-        yield path, value, st
+        yield path, value, False
     elif isinstance(value, list):
         for index, item in enumerate(value):
-            yield from fields(item, f"{path}[{index}]", st)
+            yield from fields(item, path + (index,))
     elif isinstance(value, dict):
         for key, item in value.items():
-            if key not in {"location", "__type", "segment"}:
-                embedded = key == "TXT" and value.get("__type") == "IST"
-                yield from fields(item, f"{path}.{key}" if path else key, st or embedded)
+            if key == "__type":
+                continue
+            if (key == "TXT" and isinstance(item, str) and value.get("__type") == "IST"
+                    and len(path) == 2 and path[0] == "CLs" and isinstance(path[1], int)):
+                yield path + (key,), item, True
+            else:
+                yield from fields(item, path + (key,))
+
+
+def display_path(path):
+    """Display regular identifiers directly; escape literal punctuation and digit keys."""
+    parts = []
+    for part in path:
+        if isinstance(part, int):
+            parts.append(f"[{part}]")
+        elif part.isidentifier():
+            parts.append(("." if parts else "") + part)
+        else:
+            parts.append("[" + json.dumps(part, ensure_ascii=False) + "]")
+    return "".join(parts)
 
 
 def path_references(node):
@@ -103,16 +143,20 @@ def search_rows(fmt, rows, terms, word_patterns=None, name_only=False, xref=Fals
     from smc2_hits import MAX_OCCURRENCES, search_text
 
     for row in rows:
-        for key, value, st in fields(row, st=fmt == "st"):
+        leaves = fields(row["data"]) if fmt == "ladder" else [(("text",), row["text"], True)]
+        for path, value, st in leaves:
             for line_no, line, hits, occurrences in search_text(value, terms, word_patterns, st=st):
+                key = display_path(path)
                 match = {"location": f"{row['location']}/{key}:L{line_no}",
-                         "field": key, "text": line, "terms": hits,
+                         "field": key, "field_path": list(path), "text": line, "terms": hits,
                          "occurrences": occurrences[:MAX_OCCURRENCES]}
+                if fmt == "ladder":
+                    match["segment"] = row["segment"]
                 if len(occurrences) > MAX_OCCURRENCES:
                     match["occurrences_truncated"] = True
                 if xref and fmt == "ladder":
                     from smc2_xref import ladder_context
-                    context = ladder_context(row, key)
+                    context = ladder_context(row["data"], path)
                     if context:
                         match["context"] = context
                 yield match, hits
@@ -242,7 +286,7 @@ class Query:
 
     def detail(self, items, entry):
         if self.args.full:
-            size = len(json.dumps(entry, ensure_ascii=False).encode("utf-8")) + 2
+            size = json_bytes(entry) + 2
             if size > self.detail_bytes:
                 return False
             self.detail_bytes -= size
@@ -251,12 +295,20 @@ class Query:
         items.append(entry)
         return True
 
-    def issue(self, status, reason, entity=None, member=None, code=None):
+    def issue(self, status, reason, entity=None, member=None, code=None, *, location=None, candidates=None):
         self.issues[status] += 1
         item = {"status": status, "code": code or status, "reason": reason[:500],
                 "member": member, "identity": identity(entity) if entity else None}
         if len(reason) > 500:
             item["reason_truncated"] = True
+        if location:
+            item["location"] = location
+        if candidates:
+            budget = None
+            if self.args.full:
+                # The two-byte {} placeholder accounts for detail()'s list delimiter.
+                budget = self.detail_bytes - json_bytes(dict(item, candidates={}))
+            item["candidates"] = candidate_summary(candidates, budget)
         self.detail(self.cov["skipped"], item)
 
     def emit(self, record):
@@ -270,14 +322,18 @@ class Query:
             # Object candidates keep their original flat fields for existing callers.
             record = {**record, "identity": record}
         if "data" in record:
+            original = record["data"]
             record["data"] = self.limit_data(record)
+            if record["format"] == "ladder" and not self.role:
+                # A source field named "truncated" is not a trusted preview flag.
+                record["data_truncated"] = record["data"] is not original
             if getattr(self.args, "xref", False):
                 from smc2_xref import classify
                 classify(record["data"])
         # The matcher already visits every row to count hits. Collect in that same
         # pass rather than re-opening and re-parsing the archive once per page.
         if self.args.full:
-            size = len(json.dumps(record, ensure_ascii=False).encode("utf-8")) + 2
+            size = json_bytes(record) + 2
             if size > self.remaining:
                 self.cov["output_limited"] = True
                 self.issue("partial", "结果超出单次预算，请从 next_offset 续查或缩小范围",
@@ -375,7 +431,8 @@ class Query:
                     return []
                 paths.update(found)
             if len(paths) != 1 or (names and not paths.issubset(names)):
-                self.issue("ambiguous", "显式引用与候选成员冲突", e)
+                self.issue("ambiguous", "显式引用与候选成员冲突，请用 --full 核对候选及 OEM 归属", e,
+                           candidates=sorted(set(names) | paths))
                 return []
             name = next(iter(paths))
             if e["type"] in ROLES and PurePosixPath(name).suffix[1:].casefold() in DRIVE_EXT:
@@ -385,7 +442,8 @@ class Query:
                 return []
             names = [name]
         if len(names) > 1:
-            self.issue("ambiguous", "同 ID 多成员，请核实归属或指定 --ext：" + ", ".join(names[:3]), e)
+            self.issue("ambiguous", "同 ID 多成员，请用 --full 或 members <GUID> --full 核实归属，"
+                       "仅当扩展名可消歧时使用 get --ext", e, candidates=names)
             return []
         return names
 
@@ -403,8 +461,9 @@ class Query:
         stats = {"member": name, "format": fmt, "size": len(raw), "sha256": sha256(raw).hexdigest(),
                  "records": len(rows)}
         if fmt == "ladder":
-            stats.update(elements=dict(Counter(str(c.get("__type", "?")) for row in rows for c in row["CLs"])),
-                         VLs=sum(len(row.get("VLs", [])) for row in rows))
+            stats.update(elements=dict(Counter(str(c.get("__type", "?"))
+                                               for row in rows for c in row["data"]["CLs"])),
+                         VLs=sum(len(row["data"].get("VLs", [])) for row in rows))
             stats["topology"] = "unverified"
         if not self.detail(self.out["evidence"], stats):
             self.cov["evidence_truncated"] = True
@@ -421,9 +480,12 @@ class Query:
                 return
         elif warnings:
             for warning in warnings:
-                self.issue("partial" if rows else "error", warning, entity, name,
-                           "partial_parse" if rows else "parse_failed")
-            if not rows:
+                if isinstance(warning, DeclarationIssue):
+                    self.issue("partial", warning, entity, name, warning.code, location=warning.location)
+                else:
+                    self.issue("partial" if rows else "error", warning, entity, name,
+                               "partial_parse" if rows else "parse_failed")
+            if not rows and fmt != "slwd":
                 return
         if device and fmt != "xml":
             self.issue("unsupported", "不能确认为驱动配置 XML", entity, name)
@@ -451,25 +513,26 @@ class Query:
                         self.term_counts[term]["records"] += 1
             if a.segment and a.segment != row.get("segment"):
                 continue
-            if a.field and a.field.casefold() not in json.dumps(row, ensure_ascii=False).casefold():
+            data = row["data"] if fmt == "ladder" and not self.role else row
+            if a.field and a.field.casefold() not in json.dumps(data, ensure_ascii=False).casefold():
                 continue
+            match = {"identity": identity(entity) if entity else None, "member": name,
+                     "location": row["location"], "format": fmt, "data": data}
+            if fmt == "ladder":
+                match["segment"] = row["segment"]
             if a.logic:
                 from smc2_logic import analyze_segment
                 if warnings:
                     analysis = {"status": "unverified", "topology": "unverified",
                                 "reason": "载荷解析有缺口", "expression": None}
                 else:
-                    analysis = analyze_segment(row)
+                    analysis = analyze_segment(data)
                 self.cov["logic"][analysis["status"]] += 1
+                match["logic"] = analysis
             if a.command == "draw":
-                row = dict(row, sketch=draw_segment(row), topology="unverified")
+                match["drawing"] = {"sketch": draw_segment(data), "topology": "unverified"}
             if count_source and "unique_source_records" in self.cov:
                 self.cov["unique_source_records"] += 1
-            match = {"identity": identity(entity) if entity else None, "member": name,
-                     "location": row["location"], "format": fmt, "data": row}
-            if a.logic:
-                # Derived interpretations must never overwrite (or trust) fields from the file.
-                match["logic"] = analysis
             self.emit(match)
         if self.role or (a.command == "get" and a.all):
             self.cov["partial_targets" if warnings else "searched_targets"] += 1
@@ -676,8 +739,9 @@ class Query:
         self.out["status"] = status
         self.cov["returned"] = len(self.out["matches"])
         skipped = self.cov["skipped"]
-        self.cov["skipped_truncated"] = (sum(self.issues.values()) > len(skipped)
-                                         or any(item.get("reason_truncated") for item in skipped))
+        self.cov["skipped_truncated"] = (
+            sum(self.issues.values()) > len(skipped) or
+            any(item.get("reason_truncated") or item.get("candidates", {}).get("truncated") for item in skipped))
         needs_source = self.args.command in ("get", "ladder", "draw", "config", "dat")
         self.cov["result_complete"] = (
             status in ("complete", "empty", "not_found") and self.cov.get("search_complete", True)
