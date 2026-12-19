@@ -4,8 +4,9 @@ import argparse
 from collections import Counter, defaultdict
 from contextlib import nullcontext
 from hashlib import sha256
+from itertools import chain
 import json
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import sys
 from uuid import UUID
@@ -19,8 +20,12 @@ SEARCH_ROLES = {"var": "Variables", "text": "PouBody"}
 ROLES = set(SEARCH_ROLES.values())
 LIBRARIES = {"PouIFLibraryHolder", "PouIFLibrary"}
 HOLDERS = {"SourceHolder", "PouBodySourceHolder"}
-PAYLOADS = {".xml", ".dat", ".model", ".element", ".communicationsetting"}
+DRIVE_EXT = {"param", "drive", "driveconn", "motor", "pvs", "conn", "autotune",
+             "serial", "status", "uslc"}
+PAYLOADS = {"xml", "dat", "model", "element", "communicationsetting"} | DRIVE_EXT
 MAX_CHARS = 500_000
+MAX_FULL_BYTES = 12 * 1024**2
+MAX_DETAILS_BYTES = 1024**2
 
 
 def guid(value):
@@ -68,7 +73,7 @@ def error_reason(exc):
     return f"工程文件访问失败 ({type(exc).__name__})" if isinstance(exc, OSError) else str(exc)
 
 
-def search_rows(fmt, rows, terms, word_patterns=None, name_only=False):
+def search_rows(fmt, rows, terms, word_patterns=None, name_only=False, xref=False):
     """Yield a record and the distinct folded terms found in that source row."""
     if fmt == "slwd":
         for row in rows:
@@ -105,34 +110,59 @@ def search_rows(fmt, rows, terms, word_patterns=None, name_only=False):
                          "occurrences": occurrences[:MAX_OCCURRENCES]}
                 if len(occurrences) > MAX_OCCURRENCES:
                     match["occurrences_truncated"] = True
+                if xref and fmt == "ladder":
+                    from smc2_xref import ladder_context
+                    context = ladder_context(row, key)
+                    if context:
+                        match["context"] = context
                 yield match, hits
 
 
 def arguments(argv=None, *, option_error=None):
     p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     p.add_argument("archive", type=Path)
-    p.add_argument("command", choices="members list find var text get ladder draw dat batch".split(),
+    p.add_argument("command", choices="members list find var text xref get ladder draw dat config batch".split(),
                    help="batch: read a JSON array of query argument arrays from stdin")
     p.add_argument("terms", nargs="*")
     p.add_argument("--oem", help="exact .oem member path for multi-project inputs")
     p.add_argument("--scope", help="exact name, DN, full path, ID or unique ID prefix")
     p.add_argument("--scope-type", help="restrict the scope root to this type before resolving its name")
-    p.add_argument("--all", action="store_true", help="search all variable tables or all bodies")
+    p.add_argument("--all", action="store_true", help="search across the OEM, or get --all --part ...")
     p.add_argument("--type", help="filter Entity type; find --type lists objects, list --type counts them")
     p.add_argument("--whole-word", action="store_true",
                    help="var/text: match complete identifiers (uint1 does not match uint12)")
     p.add_argument("--name-only", action="store_true",
                    help="var: match the declaration name (N) exactly, ignoring case")
     p.add_argument("--part", choices=("body", "variables", "both"))
-    p.add_argument("--ext", choices=("xml", "dat", "model", "element", "communicationsetting"))
+    p.add_argument("--ext", type=str.casefold, choices=sorted(PAYLOADS))
     p.add_argument("--field", help="filter configuration XML records by node, attribute or text")
     p.add_argument("--segment", type=int, help="one-based Ladder segment number per body")
-    p.add_argument("--limit", type=int, default=40, help="records per page: 1..500 (default 40)")
+    p.add_argument("--logic", action="store_true", help="ladder/draw: conservative network interpretation")
+    p.add_argument("--full", action="store_true", help="collect all matching records in one bounded pass")
+    p.add_argument("--export", metavar="NEW.json", help="write a full scoped result to a new local JSON file")
+    p.add_argument("--limit", type=int, help="records per page: 1..500 (default 40)")
     p.add_argument("--offset", type=int, default=0, help="zero-based start; resume at coverage.next_offset")
-    p.add_argument("--chars", type=int, default=3000, help="text or structured record characters: 1..500000 (default 3000)")
+    p.add_argument("--chars", type=int, help="text or structured record characters: 1..500000 (default 3000)")
     argv = sys.argv[1:] if argv is None else argv
     a = p.parse_args(argv)
+    if a.export is not None:
+        if option_error is not None:
+            option_error("批量子查询不能写文件，请单独使用 --export")
+        if not a.export.strip() or Path(a.export).suffix.casefold() != ".json":
+            p.error("--export 需要新的 .json 文件名")
+        a.full = True
     option_error = option_error or p.error
+    if a.full and (a.limit is not None or a.chars is not None):
+        p.error("--full / --export 自动处理页长和字符数，不可同时指定 --limit、--chars")
+    if a.full:
+        a.chars = MAX_CHARS
+    else:
+        a.limit = 40 if a.limit is None else a.limit
+        a.chars = 3000 if a.chars is None else a.chars
+    if a.logic and a.command not in ("ladder", "draw"):
+        p.error("--logic 仅适用于 ladder / draw")
+    if a.command == "xref" and (a.type or len(a.terms) != 1):
+        p.error("xref 只接收一个变量名，使用 --scope 或 --all 限定范围")
     role = SEARCH_ROLES.get(a.command)
     if role and a.type is not None and a.type.casefold() != role.casefold():
         option_error(f"{a.command} --type 仅允许 {role}，限定对象请用 --scope 和 --scope-type，枚举请用 find --type")
@@ -142,7 +172,10 @@ def arguments(argv=None, *, option_error=None):
         p.error("batch 只接收工程路径，各项查询参数放在标准输入的 JSON 数组中")
     if a.scope_type is not None and not a.scope:
         p.error("--scope-type 必须配合 --scope 使用")
-    if a.command in ("get", "ladder", "draw", "dat") and len(a.terms) != 1:
+    if a.command == "get" and a.all:
+        if a.terms or not a.part or a.type or a.scope or a.ext or a.field:
+            p.error("get --all 仅按 --part body / variables / both 提取整个 OEM 的程序数据")
+    elif a.command in ("get", "ladder", "draw", "dat", "config") and len(a.terms) != 1:
         p.error("该命令需要一个明确的查询目标")
     if a.command in ("var", "text") and not a.terms:
         p.error("请提供关键词")
@@ -153,19 +186,19 @@ def arguments(argv=None, *, option_error=None):
     if any(not t.strip() for t in a.terms) or any(v is not None and not v.strip()
                                                 for v in (a.scope, a.scope_type, a.type)):
         p.error("查询条件不能为空")
-    if a.command in ("var", "text") and bool(a.scope) == a.all:
+    if a.command in ("var", "text", "xref") and bool(a.scope) == a.all:
         p.error("选择 --scope 对象 或 --all 指定搜索范围")
     if a.command == "list" and a.terms:
         p.error("list 不接收关键词，可用 find")
-    if not (1 <= a.limit <= 500 and a.offset >= 0 and 1 <= a.chars <= MAX_CHARS):
+    if not ((a.full or 1 <= a.limit <= 500) and a.offset >= 0 and 1 <= a.chars <= MAX_CHARS):
         p.error("limit 1..500, offset >= 0, chars 1..500000")
     if a.segment is not None and (a.segment < 1 or a.command not in ("ladder", "draw")):
         p.error("--segment 仅用于 ladder / draw，序号从 1 开始")
-    if a.command in ("members", "dat") and (a.scope or a.type or a.oem):
+    if a.command in ("members", "dat", "config") and (a.scope or a.type or a.oem):
         p.error("成员查询不读取 OEM，请直接按成员路径或名称筛选")
     if ((a.command != "get" and (a.part or a.ext)) or
-            (a.command not in ("get", "dat") and a.field) or
-            (a.command not in ("text", "var") and a.all)):
+            (a.command not in ("get", "dat", "config") and a.field) or
+            (a.command not in ("text", "var", "xref", "get") and a.all)):
         p.error("请检查筛选选项是否适用于此查询")
     return a
 
@@ -184,7 +217,8 @@ class Query:
         # Compile once per query, shared across all declarations, ST and ladder members.
         self.word_patterns = {}
         if a.whole_word:
-            self.word_patterns = {t: re.compile(rf"(?<!\w){re.escape(t)}(?!\w)")
+            # Case folding can introduce a combining mark (e.g. U+0130).
+            self.word_patterns = {t: re.compile(rf"(?<![\w\u0300-\u036f]){re.escape(t)}(?![\w\u0300-\u036f])")
                                   for t in self.terms}
         self.by_id = defaultdict(list)
         self.children = defaultdict(list)
@@ -192,33 +226,64 @@ class Query:
         self.cov = {"opened": 0, "total_matches": 0, "skipped": [], "offset": a.offset}
         if self.role or a.command == "get":
             self.cov["unique_source_records"] = 0
-        if self.role:
+        if self.role or (a.command == "get" and a.all):
             self.cov.update(search_complete=False, target_entities=0, missing_roles=0,
-                            searched_targets=0, empty_targets=0, partial_targets=0,
-                            term_summary=list(self.term_counts.values()))
+                            searched_targets=0, empty_targets=0, partial_targets=0)
+        if self.role:
+            self.cov["term_summary"] = list(self.term_counts.values())
         self.out = {"query": {**vars(a), "archive": None}, "status": "not_found",
                     "identity": None, "location": None, "matches": [], "evidence": [],
                     "coverage": self.cov}
+        self.out["query"].pop("export", None)
+        self.remaining = MAX_FULL_BYTES
+        self.detail_bytes = MAX_DETAILS_BYTES
         self.issues = Counter()
         self.truncated_records = 0
 
+    def detail(self, items, entry):
+        if self.args.full:
+            size = len(json.dumps(entry, ensure_ascii=False).encode("utf-8")) + 2
+            if size > self.detail_bytes:
+                return False
+            self.detail_bytes -= size
+        elif len(items) >= 40:
+            return False
+        items.append(entry)
+        return True
+
     def issue(self, status, reason, entity=None, member=None, code=None):
         self.issues[status] += 1
-        if len(self.cov["skipped"]) < 40:
-            self.cov["skipped"].append({"status": status, "code": code or status,
-                                        "reason": reason[:500], "member": member,
-                                        "identity": identity(entity) if entity else None})
+        item = {"status": status, "code": code or status, "reason": reason[:500],
+                "member": member, "identity": identity(entity) if entity else None}
+        if len(reason) > 500:
+            item["reason_truncated"] = True
+        self.detail(self.cov["skipped"], item)
 
     def emit(self, record):
         pos = self.cov["total_matches"]
         self.cov["total_matches"] += 1
-        if not self.args.offset <= pos < self.args.offset + self.args.limit:
+        if pos < self.args.offset or self.cov.get("output_limited"):
+            return
+        if not self.args.full and pos >= self.args.offset + self.args.limit:
             return
         if "id" in record:
             # Object candidates keep their original flat fields for existing callers.
             record = {**record, "identity": record}
         if "data" in record:
             record["data"] = self.limit_data(record)
+            if getattr(self.args, "xref", False):
+                from smc2_xref import classify
+                classify(record["data"])
+        # The matcher already visits every row to count hits. Collect in that same
+        # pass rather than re-opening and re-parsing the archive once per page.
+        if self.args.full:
+            size = len(json.dumps(record, ensure_ascii=False).encode("utf-8")) + 2
+            if size > self.remaining:
+                self.cov["output_limited"] = True
+                self.issue("partial", "结果超出单次预算，请从 next_offset 续查或缩小范围",
+                           code="output_limit")
+                return
+            self.remaining -= size
         self.out["matches"].append(record)
 
     def limit_data(self, record):
@@ -287,6 +352,9 @@ class Query:
             self.issue("ambiguous", "重复的实体 ID", e)
             return []
         names = self.files.get(uid, [])
+        if e["type"] in ROLES:
+            # A drive sidecar cannot establish a missing declaration or body.
+            names = [n for n in names if PurePosixPath(n).suffix[1:].casefold() not in DRIVE_EXT]
         if self.args.ext:
             names = [n for n in names if n.casefold().endswith("." + self.args.ext)]
         # A holder is a link, never a source member by itself.
@@ -310,6 +378,9 @@ class Query:
                 self.issue("ambiguous", "显式引用与候选成员冲突", e)
                 return []
             name = next(iter(paths))
+            if e["type"] in ROLES and PurePosixPath(name).suffix[1:].casefold() in DRIVE_EXT:
+                self.issue("unsupported", "驱动配置不能作为变量声明或程序正文", e, name)
+                return []
             if self.args.ext and not name.casefold().endswith("." + self.args.ext):
                 return []
             names = [name]
@@ -327,30 +398,36 @@ class Query:
         except (ValueError, OSError) as exc:
             self.issue(error_status(exc), error_reason(exc), entity, name, "read_failed")
             return
-        fmt, rows, warnings = parse_payload(raw, kind)
+        device = PurePosixPath(name).suffix[1:].casefold() in DRIVE_EXT
+        fmt, rows, warnings = parse_payload(raw, kind, device=device)
         stats = {"member": name, "format": fmt, "size": len(raw), "sha256": sha256(raw).hexdigest(),
                  "records": len(rows)}
-        if len(self.out["evidence"]) < 40:
-            self.out["evidence"].append(stats)
         if fmt == "ladder":
             stats.update(elements=dict(Counter(str(c.get("__type", "?")) for row in rows for c in row["CLs"])),
                          VLs=sum(len(row.get("VLs", [])) for row in rows))
-        if self.role and fmt == "empty" and not warnings:
+            stats["topology"] = "unverified"
+        if not self.detail(self.out["evidence"], stats):
+            self.cov["evidence_truncated"] = True
+        if (self.role or (a.command == "get" and a.all)) and fmt == "empty" and not warnings:
             self.cov["empty_targets"] += 1
             return
         if fmt in ("unknown", "nrbf", "encrypted", "empty"):
             state = {"unknown": "unsupported", "nrbf": "unsupported"}.get(fmt, fmt)
             if self.role and fmt == "empty":
                 state = "partial"
-            self.issue(state, " / ".join(warnings[:3]) or fmt, entity, name,
-                       "parse_failed" if fmt == "unknown" else state)
+            for warning in warnings or [fmt]:
+                self.issue(state, warning, entity, name, "parse_failed" if fmt == "unknown" else state)
             if fmt != "nrbf" or a.command != "dat":
                 return
         elif warnings:
-            self.issue("partial" if rows else "error", " / ".join(warnings[:3]), entity, name,
-                       "partial_parse" if rows else "parse_failed")
+            for warning in warnings:
+                self.issue("partial" if rows else "error", warning, entity, name,
+                           "partial_parse" if rows else "parse_failed")
             if not rows:
                 return
+        if device and fmt != "xml":
+            self.issue("unsupported", "不能确认为驱动配置 XML", entity, name)
+            return
         if (etype == "Variables" and fmt != "slwd") or (etype == "PouBody" and fmt not in ("st", "ladder")):
             self.issue("unsupported", "角色和实际载荷不符，无法确认声明或正文", entity, name)
             return
@@ -360,12 +437,12 @@ class Query:
         count_source = source not in self.counted_members
         self.counted_members.add(source)
         if self.role:
-            rows = search_rows(fmt, rows, self.terms, self.word_patterns, a.name_only)
+            rows = search_rows(fmt, rows, self.terms, self.word_patterns, a.name_only,
+                               getattr(a, "xref", False))
         elif a.command in ("ladder", "draw"):
             if fmt != "ladder":
                 self.issue("unsupported", "非可读梯形图", entity, name)
                 return
-            stats["topology"] = "unverified"
         for row in rows:
             if self.role:
                 row, hits = row
@@ -376,13 +453,25 @@ class Query:
                 continue
             if a.field and a.field.casefold() not in json.dumps(row, ensure_ascii=False).casefold():
                 continue
+            if a.logic:
+                from smc2_logic import analyze_segment
+                if warnings:
+                    analysis = {"status": "unverified", "topology": "unverified",
+                                "reason": "载荷解析有缺口", "expression": None}
+                else:
+                    analysis = analyze_segment(row)
+                self.cov["logic"][analysis["status"]] += 1
             if a.command == "draw":
                 row = dict(row, sketch=draw_segment(row), topology="unverified")
             if count_source and "unique_source_records" in self.cov:
                 self.cov["unique_source_records"] += 1
-            self.emit({"identity": identity(entity) if entity else None, "member": name,
-                       "location": row["location"], "format": fmt, "data": row})
-        if self.role:
+            match = {"identity": identity(entity) if entity else None, "member": name,
+                     "location": row["location"], "format": fmt, "data": row}
+            if a.logic:
+                # Derived interpretations must never overwrite (or trust) fields from the file.
+                match["logic"] = analysis
+            self.emit(match)
+        if self.role or (a.command == "get" and a.all):
             self.cov["partial_targets" if warnings else "searched_targets"] += 1
 
     def member_query(self):
@@ -390,10 +479,11 @@ class Query:
         if self.args.command == "members":
             for name, size in names.items():
                 if not self.terms or any(t in name.casefold() for t in self.terms):
-                    self.emit({"member": name, "size": size})
+                    self.emit({"member": name, "size": size, "status": "listed"})
             return
         key = self.terms[0]
-        candidates = [n for n in names if n.casefold().endswith(".dat")]
+        suffixes = {"dat"} if self.args.command == "dat" else DRIVE_EXT
+        candidates = [n for n in names if PurePosixPath(n).suffix[1:].casefold() in suffixes]
         found = [n for n in candidates if n.casefold() == key]
         if not found:
             found = [n for n in candidates if PurePosixPath(n).name.casefold().startswith(key)]
@@ -403,30 +493,33 @@ class Query:
         elif found:
             for name in found:
                 self.emit({"member": name, "size": names[name]})
-            self.issue("ambiguous", "多个 DAT 候选，请指定完整成员路径")
+            self.issue("ambiguous", "多个成员候选，请指定完整成员路径")
 
     def targets(self, pool):
         a = self.args
         entities = self.entities
-        if self.role:
+        if self.role or (a.command == "get" and a.all):
             # OEM order is parent first. A nested POU starts its own set of roles.
+            requested = {self.role} if self.role else {
+                "body": {"PouBody"}, "variables": {"Variables"}, "both": ROLES}[a.part]
             owners, missing, ids = {}, {}, []
             for i in pool:
                 e = entities[i]
                 if e["type"] in POUS:
                     owners[i] = i
-                    missing[i] = e
+                    for role in sorted(requested):
+                        missing[i, role] = e
                 else:
                     owners[i] = owners.get(e["parent"])
-                    if e["type"] == self.role:
+                    if e["type"] in requested:
                         ids.append(i)
-                        missing.pop(owners[i], None)
+                        missing.pop((owners[i], e["type"]), None)
             self.cov["missing_roles"] = len(missing)
             if not ids:
                 self.issue("partial", "指定范围内未定位到目标角色，未检索载荷", code="no_target_role")
-            code = "missing_body" if self.role == "PouBody" else "missing_variables"
-            for e in missing.values():
-                self.issue("partial", f"未定位到所属 {self.role} 角色", e, code=code)
+            for (_, role), e in missing.items():
+                code = "missing_body" if role == "PouBody" else "missing_variables"
+                self.issue("partial", f"未定位到所属 {role} 角色", e, code=code)
             return ids
         i = self.resolve(pool, self.terms[0])
         if i is None:
@@ -450,7 +543,9 @@ class Query:
         # A configuration node can own a member or group children with distinct GUIDs.
         def has_file(j):
             child = entities[j]
-            return bool(self.files.get(guid(child["id"]))) or any(path_references(self.project.nodes[j]))
+            names = self.files.get(guid(child["id"]), ())
+            paths = path_references(self.project.nodes[j])
+            return any(not a.ext or n.casefold().endswith("." + a.ext) for n in chain(names, paths))
         if has_file(i):
             return [i]
         ids = [j for j in self.descendants(i, True) if entities[j]["type"] not in HOLDERS and has_file(j)]
@@ -460,8 +555,10 @@ class Query:
 
     def execute(self):
         a = self.args
+        if a.logic:
+            self.cov["logic"] = Counter()
         self.cov["members"] = len(self.project.members)
-        if a.command in ("members", "dat"):
+        if a.command in ("members", "dat", "config"):
             return self.member_query()
         oems = [n for n in self.project.members if n.casefold().endswith(".oem")]
         if not a.oem and len(oems) > 1:
@@ -482,7 +579,7 @@ class Query:
                 pool = [i for i in pool if self.entities[i]["type"].casefold() == a.scope_type.casefold()]
             scope = self.resolve(pool, a.scope.casefold())
             if scope is None:
-                if self.role and not self.issues:
+                if not self.issues:
                     self.issue("not_found", "未找到指定范围，未检索载荷", code="scope_not_found")
                 return
             scope_type = self.entities[scope]["type"]
@@ -520,7 +617,7 @@ class Query:
         for name in sorted(self.in_scope):
             path = PurePosixPath(name)
             key = guid(path.stem)
-            if key and path.suffix.casefold() in PAYLOADS:
+            if key and path.suffix[1:].casefold() in PAYLOADS:
                 self.files[key].append(name)
         targets = self.targets(pool)
         self.cov["target_entities"] = len(targets)
@@ -538,6 +635,9 @@ class Query:
             with (Project(self.args.archive) if project is None else nullcontext(project)) as self.project:
                 self.project.begin_query()
                 self.out["query"]["archive"] = "directory" if self.project.is_directory else "file"
+                if self.args.command == "xref":
+                    from smc2_xref import xref
+                    return xref(self.args, self.project, Query)
                 self.execute()
         except (OSError, ValueError, RecursionError) as exc:
             self.issue(error_status(exc), error_reason(exc))
@@ -551,29 +651,67 @@ class Query:
         clipped = bool(self.truncated_records) or self.cov.get("occurrences_truncated", False)
         self.cov.update(issues=dict(self.issues), truncated=page or clipped,
                         truncated_records=self.truncated_records, has_more=end < total,
-                        next_offset=end if end < total else None)
+                        next_offset=end if self.args.offset < end < total else None)
         if self.truncated_records:
             self.cov["issues"]["truncated"] = self.truncated_records
         candidates_only = "ambiguous" in self.issues and not self.out["evidence"]
-        if self.role:
+        if "searched_targets" in self.cov:
             cov = self.cov
             checked = cov["searched_targets"] + cov["empty_targets"]
             cov["unread_targets"] = cov["target_entities"] - checked - cov["partial_targets"]
             cov["search_complete"] = checked > 0 and checked == cov["target_entities"] and not cov["missing_roles"]
-        if self.role and self.cov["search_complete"] and not self.cov["searched_targets"]:
+        if self.cov.get("search_complete") and not self.cov["searched_targets"]:
             status = "empty"
-        elif self.role and (checked or self.cov["partial_targets"]) and not self.cov["search_complete"]:
+        elif ("searched_targets" in self.cov and (checked or self.cov["partial_targets"])
+              and not self.cov["search_complete"]):
             status = "partial"
-        elif len(self.issues) == 1 and (not total or candidates_only or self.args.command == "dat"):
+        elif len(self.issues) == 1 and (not total or candidates_only or self.args.command in ("dat", "config")):
             status = next(iter(self.issues))
-        elif self.issues or page or self.truncated_records:
+        elif self.issues or page or clipped or (self.args.full and self.cov.get("evidence_truncated")):
             status = "partial"
         elif total or (self.args.command == "list" and self.out["evidence"]):
             status = "complete"
         else:
             status = "not_found"
         self.out["status"] = status
+        self.cov["returned"] = len(self.out["matches"])
+        skipped = self.cov["skipped"]
+        self.cov["skipped_truncated"] = (sum(self.issues.values()) > len(skipped)
+                                         or any(item.get("reason_truncated") for item in skipped))
+        needs_source = self.args.command in ("get", "ladder", "draw", "config", "dat")
+        self.cov["result_complete"] = (
+            status in ("complete", "empty", "not_found") and self.cov.get("search_complete", True)
+            and not self.cov["truncated"] and not self.cov.get("evidence_truncated")
+            and not self.cov["skipped_truncated"] and not self.issues.get("not_found")
+            and (not needs_source or bool(self.out["evidence"])))
         return self.out
+
+
+def export_json(args, result):
+    """Only a direct CLI request may create a new local result; never overwrite."""
+    target = Path(args.export)
+    try:
+        # Reject network/device paths and alternate streams before resolving the path.
+        win = PureWindowsPath(target)
+        if (win.drive.startswith("\\\\") or win.is_reserved()
+                or any(":" in part for part in win.parts if part != win.anchor)):
+            return {"status": "error", "error": "请使用普通本地文件名导出"}
+        resolved = target.resolve()
+        if resolved.as_posix().startswith("//"):
+            return {"status": "error", "error": "请将结果导出到本地目录"}
+        if args.archive.is_dir() and args.archive.resolve() in resolved.parents:
+            return {"status": "error", "error": "导出文件必须位于解包工程目录之外"}
+        result["query"].pop("export", None)
+        data = (json.dumps(result, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+        with target.open("xb") as stream:
+            stream.write(data)
+    except (OSError, RuntimeError, ValueError, RecursionError):
+        return {"status": "error", "error": "导出失败，请核对本地新文件名和权限，已存在的文件不会覆盖"}
+    cov = result["coverage"]
+    return {"status": result["status"], "exported": True, "bytes": len(data),
+            "sha256": sha256(data).hexdigest(),
+            "coverage": {k: v for k, v in cov.items() if k not in
+                         ("opened_paths", "term_summary", "skipped")}}
 
 
 if __name__ == "__main__":
@@ -583,6 +721,8 @@ if __name__ == "__main__":
         result = run_batch(args.archive, sys.stdin.buffer, arguments, Query)
     else:
         result = Query(args).run()
+        if args.export is not None and result["status"] != "error":
+            result = export_json(args, result)
     sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
     print(json.dumps(result, ensure_ascii=False, allow_nan=False))
     sys.exit(0 if result["status"] in ("complete", "not_found", "empty") else 2)

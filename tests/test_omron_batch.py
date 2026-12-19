@@ -1,6 +1,7 @@
 """Check the batch CLI against independent calls on a synthetic archive."""
 
 import io
+import hashlib
 import json
 import subprocess
 import sys
@@ -47,6 +48,29 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(batch["coverage"]["read_bytes"], batch["results"][1]["coverage"]["read_bytes"])
         self.assertEqual(before, self.archive.read_bytes())
         self.assertEqual(list(self.archive.parent.iterdir()), [self.archive])
+
+    def test_scoped_lookup_opens_only_required_members_once(self):
+        from smc2_query import Query, arguments
+
+        with smc2_index.Project(self.archive) as project, patch.object(
+                ZipFile, "open", autospec=True, side_effect=ZipFile.open) as opened:
+            def run(*args):
+                result = Query(arguments([str(self.archive), *args])).run(project=project)
+                self.assertEqual(result["status"], "complete")
+                return result
+
+            run("members", "--full")
+            opened.assert_not_called()
+            run("find", "Main")
+            run("list")
+            self.assertEqual(opened.call_count, 1)
+            for _ in range(2):
+                hit = run("var", "xSample", "--name-only", "--scope", "Main")
+                self.assertEqual(hit["matches"][0]["data"]["N"], "xSample")
+            self.assertEqual([call.args[1].filename for call in opened.call_args_list],
+                             ["s/core.oem", f"s/{uid(2)}.xml"])
+            self.assertEqual(hit["coverage"]["read_bytes"],
+                             sum(len(self.data[k].encode()) for k in ("s/core.oem", f"s/{uid(2)}.xml")))
 
     def test_invalid_entry_and_partial_results_do_not_hide_later_queries(self):
         jobs = [["get", "Cycle"], ["batch"], ["--help"], ["var"], ["find", 3],
@@ -115,6 +139,58 @@ class BatchTests(unittest.TestCase):
                 project.read(f"s/{uid(2)}.xml")
             self.assertEqual(project.read_bytes, total)
             self.assertEqual(project.total_reads, total)
+
+    def test_scoped_export_is_local_exclusive_and_disabled_in_batch(self):
+        target = self.archive.parent / "private-output.json"
+        job = ["xref", "xSample", "--scope", "Main", "--export", str(target)]
+        denied = self.invoke("batch", stdin=json.dumps([job]).encode(), code=2)
+        self.assertEqual(denied["results"][0]["status"], "error")
+        self.assertFalse(target.exists())
+        summary = self.invoke(*job)
+        self.assertTrue(summary["exported"])
+        self.assertNotIn("xSample", json.dumps(summary))
+        self.assertNotIn(target.name, json.dumps(summary))
+        data = target.read_bytes()
+        self.assertEqual(summary["sha256"], hashlib.sha256(data).hexdigest())
+        self.assertNotIn(target.name.encode(), data)
+        self.assertEqual(json.loads(data), self.invoke(*job[:-2], "--full"))
+        self.assertEqual(self.invoke(*job, code=2)["status"], "error")
+        self.assertEqual(data, target.read_bytes())
+        inside = self.archive.parent / "bad.json"
+        self.archive = self.archive.parent
+        self.assertEqual(self.invoke("members", "--export", str(inside), code=2)["status"], "error")
+        self.assertFalse(inside.exists())
+
+    def test_full_budget_preserves_a_contiguous_prefix_and_next_offset(self):
+        import smc2_query
+        def page(offset):
+            args = smc2_query.arguments([str(self.archive), "members", "--full", "--offset", str(offset)])
+            return smc2_query.Query(args).run()
+        expected = page(0)["matches"]
+        collected = []
+        with patch.object(smc2_query, "MAX_FULL_BYTES", 160):
+            while len(collected) < len(expected):
+                out = page(len(collected))
+                self.assertEqual(out["status"], "partial")
+                self.assertFalse(out["coverage"]["result_complete"])
+                self.assertTrue(out["matches"])
+                collected.extend(out["matches"])
+                if len(collected) < len(expected):
+                    self.assertEqual(out["coverage"]["next_offset"], len(collected))
+                    self.assertTrue(out["coverage"]["output_limited"])
+        self.assertEqual(collected, expected)
+        with patch.object(smc2_query, "MAX_FULL_BYTES", 1):
+            stuck = page(0)
+        self.assertEqual(stuck["status"], "partial")
+        self.assertTrue(stuck["coverage"]["output_limited"])
+        self.assertIsNone(stuck["coverage"]["next_offset"])
+
+    def test_export_rejects_reserved_names_and_alternate_streams(self):
+        from smc2_query import arguments, export_json
+        for name in ("NUL.json", "copy.dat:other.json", "//host/share/out.json"):
+            args = arguments([str(self.archive), "members", "--export", name])
+            with patch.object(Path, "resolve", side_effect=AssertionError("unexpected path access")):
+                self.assertEqual(export_json(args, {})["status"], "error")
 
     def test_output_limit_reports_first_unreturned_request(self):
         import smc2_batch

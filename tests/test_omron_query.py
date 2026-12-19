@@ -85,6 +85,16 @@ class QueryTests(unittest.TestCase):
             self.assertEqual(result["query"]["archive"], expected)
             self.assertEqual(result["status"], "complete" if expected else "error")
 
+    def test_inventory_is_not_a_decode_claim(self):
+        self.data.update({"aux/": b"", "aux/empty": b"", "aux/nested.zip": b"PK", "other.xyz": b"?"})
+        result = self.run_query("members", "--full")
+        expected = [(name, len(data.encode() if isinstance(data, str) else data))
+                    for name, data in self.data.items() if not name.endswith("/")]
+        self.assertCountEqual([(m["member"], m["size"]) for m in result["matches"]], expected)
+        self.assertTrue(all(m.get("status") == "listed" for m in result["matches"]))
+        self.assertTrue(result["coverage"]["result_complete"])
+        self.assertEqual(result["coverage"]["opened"], 0)
+
     def test_minimal_reads_and_ambiguity(self):
         self.assertEqual(self.run_query("members", ".dat")["coverage"]["opened"], 0)
         self.assertEqual(self.run_query("list")["coverage"]["opened"], 1)
@@ -299,6 +309,10 @@ class QueryTests(unittest.TestCase):
 
     def test_invalid_query_options_fail_before_opening_project(self):
         for args in (("var", "--scope", "Main"), ("text", "--all"), ("find",),
+                     ("get", "--all"), ("get", "Main", "--part", "both", "--all"),
+                     ("get", "Main", "--full", "--limit=2"), ("members", "--full", "--chars", "1"),
+                     ("xref", "word"), ("get", "Main", "--logic"), ("config",),
+                     ("members", "--export", "result.txt"),
                      ("find", "--type", " "), ("find", "Main", "--whole-word"), ("list", "--whole-word"),
                      ("text", "x", "--all", "--name-only"), ("find", "Main", "--name-only"),
                      ("find", "Main", "--scope-type", "Program"), ("batch", "--chars", "3000"),
@@ -432,6 +446,33 @@ class QueryTests(unittest.TestCase):
         self.assertEqual(cov["skipped"][0]["code"], "partial_parse")
         self.assertEqual(cov["term_summary"], [{"term": "xSample", "records": 1}, {"term": "absent", "records": 0}])
 
+    def test_every_bad_segment_is_disclosed_or_explicitly_counted_as_omitted(self):
+        member = f"s/{uid(4)}.xml"
+        self.data[member] = '{"CLs":[]}' + '{"CLs":1}' * 45 + '{"CLs":[]}'
+        for flags, count in [((), 40), (("--full",), 45)]:
+            out = self.run_query("ladder", uid(4), *flags)
+            cov = out["coverage"]
+            self.assertEqual(out["status"], "partial")
+            self.assertFalse(cov["result_complete"])
+            self.assertEqual([m["data"]["segment"] for m in out["matches"]], [1, 47])
+            self.assertEqual(cov["issues"]["partial"], 45)
+            self.assertEqual(cov["skipped_truncated"], count != 45)
+            self.assertEqual(len(cov["skipped"]), count)
+            for index, issue in enumerate(cov["skipped"], 2):
+                self.assertEqual((issue["member"], issue["code"]), (member, "partial_parse"))
+                self.assertTrue(issue["reason"].startswith(f"segment[{index}] "))
+
+    def test_long_gap_reason_cannot_look_like_an_unabridged_report(self):
+        self.data[f"s/{uid(3)}.xml"] = (
+            "<data><" + "x" * 510 + "><StructuredTextModel>opaque</StructuredTextModel></" +
+            "x" * 510 + "></data>")
+        result = self.run_query("get", uid(3), "--full")
+        cov = result["coverage"]
+        self.assertFalse(cov["result_complete"])
+        self.assertTrue(cov["skipped_truncated"])
+        self.assertTrue(cov["skipped"][0]["reason_truncated"])
+        self.assertEqual(len(cov["skipped"][0]["reason"]), 500)
+
     def test_roles_scope_and_escaping(self):
         result = self.run_query("get", "Main", "--part", "body")
         self.assertEqual(result["status"], "complete")
@@ -457,6 +498,73 @@ class QueryTests(unittest.TestCase):
         result = self.run_query("draw", uid(4), "--segment", "1")
         self.assertIn("sketch", result["matches"][0]["data"])
         self.assertEqual(self.run_query("ladder", uid(4), "--segment", "99")["status"], "not_found")
+
+    def test_full_single_pass_preserves_original_segments_and_logic_is_separate(self):
+        row = {"CLs": [{"__type": "LD", "Var": "Input"}, {"__type": "ST", "Var": "Run", "X": 1}],
+               "VLs": [], "LRI": 2, "RRI": 3}
+        source = [row] * 505 + [dict(row, CMT="说明" * 3500), dict(row, logic={"status": "fake"})]
+        self.data[f"s/{uid(4)}.xml"] = "".join(json.dumps(s, ensure_ascii=False) for s in source)
+        first = self.run_query("ladder", uid(4))
+        self.assertEqual(first["coverage"]["next_offset"], 40)
+        self.assertFalse(first["coverage"]["result_complete"])
+        out = self.run_query("ladder", uid(4), "--logic", "--full")
+        self.assertEqual(out["status"], "complete")
+        cov = out["coverage"]
+        self.assertTrue(cov["result_complete"])
+        self.assertEqual((cov["returned"], cov["opened"], cov["truncated_records"]), (507, 2, 0))
+        self.assertEqual(cov["logic"], {"candidate": 506, "unverified": 1})
+        for number, (expected, match) in enumerate(zip(source, out["matches"]), 1):
+            data = match["data"]
+            self.assertEqual(data["segment"], number)
+            self.assertTrue({k: v for k, v in data.items() if k not in ("location", "segment")} == expected)
+        self.assertEqual(out["matches"][0]["logic"]["expression"], "Run := Input;")
+        self.assertIsNone(out["matches"][-1]["logic"]["expression"])
+
+    def test_all_parts_never_hide_missing_roles_clips_or_protection(self):
+        self.data[f"s/{uid(3)}.xml"] = "<StructuredTextModel><Text>" + "a" * 500001 + "</Text></StructuredTextModel>"
+        out = self.run_query("get", "--all", "--part", "both", "--full")
+        cov = out["coverage"]
+        self.assertEqual(out["status"], "partial")
+        self.assertFalse(cov["result_complete"] or cov["search_complete"])
+        self.assertEqual((cov["truncated_records"], cov["missing_roles"], cov["unread_targets"]), (1, 1, 2))
+        self.assertEqual({x["code"] for x in cov["skipped"]}, {"missing_variables", "encrypted", "missing_member"})
+        self.assertIsNone(cov["next_offset"])
+        self.assertNotIn("protected-text", json.dumps(out))
+        self.data["other/core.oem"] = self.data["s/core.oem"]
+        out = self.run_query("get", "--all", "--part", "both", "--full")
+        self.assertEqual(out["status"], "ambiguous")
+        self.assertFalse(out["coverage"]["search_complete"] or out["coverage"]["result_complete"])
+
+    def test_mixed_model_and_casefolded_word_boundaries(self):
+        self.data[f"s/{uid(3)}.xml"] = (
+            '<data><StructuredTextModel><Text>İMotor := FALSE;</Text></StructuredTextModel>'
+            '<StructuredTextModel type="string">Motor := TRUE;</StructuredTextModel></data>')
+        out = self.run_query("text", "Motor", "--whole-word", "--scope", "Main", "--full")
+        row, = out["matches"]
+        self.assertIn("/StructuredTextModel[2]/string", row["location"])
+        self.assertTrue(out["coverage"]["result_complete"])
+
+    def test_drive_files_are_scoped_and_do_not_substitute_for_code(self):
+        self.data[f"s/{uid(6)}.param"] = '<parameters><parameter index="7" value="42"/></parameters>'
+        self.data[f"s/{uid(6)}.driveConn"] = (
+            '<connection serialNumber="HIDDEN"><Certificate>HIDDEN</Certificate>'
+            '<address>HIDDEN.local</address><parameter name="serial_no" value="HIDDEN"/>'
+            '<parameter address="42"/></connection>')
+        self.data[f"s/{uid(8)}.drive"] = "<StructuredTextModel><Text>Bad := 1;</Text></StructuredTextModel>"
+        self.assertEqual(self.run_query("config", uid(6))["status"], "ambiguous")
+        direct = self.run_query("config", f"s/{uid(6)}.param", "--field", "index")
+        self.assertEqual(direct["coverage"]["opened"], 1)
+        self.assertEqual(direct["matches"][0]["data"]["attributes"], {"index": "7", "value": "42"})
+        obj = self.run_query("get", "Job", "--ext", "param", "--field", "index")
+        self.assertEqual(obj["matches"][0]["data"], direct["matches"][0]["data"])
+        masked = self.run_query("get", "Job", "--ext", "driveConn")
+        self.assertNotIn("HIDDEN", json.dumps(masked))
+        self.assertEqual(masked["status"], "partial")
+        self.assertIn("[redacted]", json.dumps(masked))
+        self.assertEqual(masked["matches"][-1]["data"]["attributes"]["address"], "42")
+        self.assertEqual(self.run_query("config", f"{uid(8)}.drive")["status"], "unsupported")
+        self.assertEqual(self.run_query("get", "Other", "--part", "body")["status"], "partial")
+        self.assertEqual(self.run_query("dat", f"{uid(6)}.param")["status"], "not_found")
 
     def test_config_and_dat(self):
         result = self.run_query("get", "Tasks", "--ext", "xml")

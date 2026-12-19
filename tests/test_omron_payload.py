@@ -57,6 +57,32 @@ class XML(unittest.TestCase):
             self.assertNotIn("private-data", str(rows))
         self.assertEqual(read("<!DOCTYPE r><EncryptedFile/>")[0], "unknown")
 
+    def test_st_mixed_models_keep_source_order_and_locations(self):
+        xml = ('<data xmlns:i="urn:type"><Text>outside</Text>'
+               '<StructuredTextModel i:type="a:string">A := B;</StructuredTextModel>'
+               '<StructuredTextModel><Text>C := D;</Text></StructuredTextModel>'
+               '<StructuredTextModel i:type="a:string">E := F;</StructuredTextModel></data>')
+        fmt, rows, issues = parse_payload(xml.encode(), "PouBody/StructuredText")
+        self.assertEqual((fmt, issues), ("st", []))
+        self.assertEqual(rows, [
+            {"location": "/data[1]/StructuredTextModel[1]/string", "text": "A := B;"},
+            {"location": "/data[1]/StructuredTextModel[2]/Text[1]", "text": "C := D;"},
+            {"location": "/data[1]/StructuredTextModel[3]/string", "text": "E := F;"},
+        ])
+
+    def test_st_unread_model_does_not_hide_siblings_or_prove_completeness(self):
+        protected = "<EncryptedFile><StructuredTextModel><Text>HIDDEN</Text></StructuredTextModel></EncryptedFile>"
+        readable = "<StructuredTextModel><Text>readable</Text></StructuredTextModel>"
+        for body in (protected, escape(protected), escape("<!DOCTYPE r><r/>"), "opaque", "<Other/>"):
+            with self.subTest(body=body):
+                xml = (f'<data>{readable}<StructuredTextModel type="string">{body}</StructuredTextModel>'
+                       f'{readable}</data>')
+                fmt, rows, issues = parse_payload(xml.encode(), "PouBody")
+                self.assertEqual(fmt, "st")
+                self.assertEqual([r["text"] for r in rows], ["readable", "readable"])
+                self.assertTrue(any("StructuredTextModel[2]" in i for i in issues))
+                self.assertNotIn("HIDDEN", repr((rows, issues)))
+
     def test_xml_coordinates_preserve_same_name_siblings(self):
         xml = (' <data xmlns:t="urn:task"><t:AssociatedProgramData ProgramName="P" SequenceNumber="3"/>'
                '<DataType Name="A"><DataType Name="B"/></DataType>'

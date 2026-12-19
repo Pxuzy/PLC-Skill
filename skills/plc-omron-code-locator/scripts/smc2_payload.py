@@ -11,7 +11,8 @@ _BOMS = ((codecs.BOM_UTF32_LE, "utf-32-le"), (codecs.BOM_UTF32_BE, "utf-32-be"),
          (codecs.BOM_UTF16_LE, "utf-16-le"), (codecs.BOM_UTF16_BE, "utf-16-be"))
 _SENSITIVE = re.compile(
     r"pass(?:word|phrase|wd)|pwd|token|secret|(?:api|private|access)[-_\s]*key|"
-    r"connectionstring|密码|口令|私钥|密钥|令牌", re.I)
+    r"connectionstring|certificate|密码|口令|私钥|密钥|令牌|证书", re.I)
+_DEVICE_ID = re.compile(r"serial(?:number|no|id)?|macaddress|ipaddress|hostname|username|author", re.I)
 
 
 def _decode(raw):
@@ -65,12 +66,22 @@ def _local(name):
     return name.rsplit("}", 1)[-1]
 
 
-def _redact(node, inherited=False):
-    sensitive = inherited or _SENSITIVE.search(_local(node.tag)) or any(
-        _local(k).lower() in ("key", "name") and _SENSITIVE.search(v) for k, v in node.items())
+def _sensitive(field, value, device):
+    if _SENSITIVE.search(field):
+        return True
+    if not device:
+        return False
+    name = re.sub(r"[-_.\s]", "", field)
+    return _DEVICE_ID.fullmatch(name) or (name.casefold() == "address" and any(c in value for c in ".:"))
+
+
+def _redact(node, inherited=False, *, device=False):
+    sensitive = inherited or _sensitive(_local(node.tag), node.text or "", device) or any(
+        _local(k).lower() in ("key", "name") and _sensitive(v, node.get("value") or node.text or "", device)
+        for k, v in node.items())
     changed = False
-    for key in node.attrib:
-        if sensitive or _SENSITIVE.search(_local(key)):
+    for key, value in node.items():
+        if sensitive or (value and _sensitive(_local(key), value, device)):
             node.set(key, "[redacted]")
             changed = True
     if sensitive and node.text:
@@ -80,7 +91,7 @@ def _redact(node, inherited=False):
         node.tail = "[redacted]"
         changed = True
     for child in node:
-        changed |= _redact(child, sensitive)
+        changed |= _redact(child, sensitive, device=device)
     return changed
 
 
@@ -89,6 +100,8 @@ def _walk(node, path="", index=1):
     if len(path) > 4096:
         raise ValueError("XML 路径过长")
     yield node, path
+    if _local(node.tag) == "EncryptedFile":
+        return
     counts = Counter()
     for child in node:
         tag = _local(child.tag)
@@ -102,39 +115,62 @@ def _encrypted(root, path):
         for key, value in [*node.items(), (node.tag, node.text)]:
             if _local(key) in ("EncryptionLock", "Checksum") and value:
                 info[_local(key)] = value[:80]
-    return "encrypted", [info], []
+    return info
+
+
+def _st_string(node, path):
+    source = node.text
+    if not any(_local(k) == "type" and v.split(":")[-1] == "string" for k, v in node.items()):
+        return None
+    if source.lstrip().startswith("<"):
+        try:
+            inner = _xml(source)
+        except ValueError:
+            return None
+        if _local(inner.tag) == "EncryptedFile":
+            return _encrypted(inner, path + "/string/EncryptedFile[1]")
+    elif re.search(r":=|\b(?:THEN\b|RETURN\s*;|\w+\s*\([^;()]*\)\s*;)", source, re.I):
+        return {"location": path + "/string", "text": source}
+    return None
 
 
 def _xml_payload(root, kind):
-    rows = []
+    rows, issues, protected = [], [], []
     model = None
+    # A member may contain several independent models. Never descend into a protected one.
     for node, path in _walk(root):
         tag = _local(node.tag)
         if tag == "EncryptedFile":
-            return _encrypted(node, path)
-        if tag == "StructuredTextModel":
-            model = node, path
-        if model and path.startswith(model[1] + "/") and tag == "Text":
-            rows.append({"location": path, "text": "".join(node.itertext())})
+            protected.append(_encrypted(node, path))
+        elif tag == "StructuredTextModel":
+            model = path
+            if (node.text or "").strip():
+                part = _st_string(node, path)
+                if part is None:
+                    issues.append(f"{path} 无法确认 ST 字符串正文")
+                elif "text" in part:
+                    rows.append(part)
+                else:
+                    protected.append(part)
+            if any(_local(child.tag) not in ("Text", "EncryptedFile") or (child.tail or "").strip()
+                   for child in node):
+                issues.append(f"{path} 无法确认 ST 正文结构")
+        elif tag == "Text" and "/StructuredTextModel[" in path:
+            if any(_local(child.tag) in ("EncryptedFile", "StructuredTextModel") for child in node.iter()):
+                issues.append(f"{path} 含嵌套模型或受保护内容，跳过此节点")
+            else:
+                rows.append({"location": path, "text": "".join(node.itertext())})
+    if any(row["text"].strip() for row in rows):
+        issues.extend(f"{p['location']} 受保护，未读取正文" for p in protected)
+        return "st", rows, issues
+    if protected:
+        return "encrypted", protected, issues
+    if issues:
+        return "unknown", [], issues
     if model:
-        if any(row["text"].strip() for row in rows):
-            return "st", rows, []
-        node, path = model
-        source = node.text or ""
-        if not source.strip():
-            if any(_local(child.tag) != "Text" or (child.tail or "").strip() for child in node):
-                return "unknown", [], [f"{path} 无法确认 ST 正文结构"]
-            if kind.partition("/")[0] == "Variables":
-                return "unknown", [], [f"{path} 空 ST 模型不能证明变量表为空"]
-            return "empty", [], []
-        if any(_local(k) == "type" and v.split(":")[-1] == "string" for k, v in node.items()):
-            if source.lstrip().startswith("<"):
-                inner = _xml(source)
-                if _local(inner.tag) == "EncryptedFile":
-                    return _encrypted(inner, path + "/string/EncryptedFile[1]")
-            elif re.search(r":=|\b(?:THEN\b|RETURN\s*;|\w+\s*\([^;()]*\)\s*;)", source, re.I):
-                return "st", [{"location": path + "/string", "text": source}], []
-        return "unknown", [], [f"{path} 无法确认 ST 字符串正文"]
+        if kind.partition("/")[0] == "Variables":
+            return "unknown", [], [f"{model} 空 ST 模型不能证明变量表为空"]
+        return "empty", [], []
     if ("Variables" in kind.split("/") and _local(root.tag) == "Variables"
             and not len(root) and not (root.text or "").strip()):
         return "empty", [], []
@@ -296,7 +332,7 @@ def _ladder(text, kind):
     return fmt, rows, issues
 
 
-def parse_payload(raw: bytes, kind: str) -> tuple[str, list[dict], list[str]]:
+def parse_payload(raw: bytes, kind: str, *, device=False) -> tuple[str, list[dict], list[str]]:
     """Identify by content first. Positions index decoded characters or original bytes."""
     offset = len(codecs.BOM_UTF8) if raw.startswith(codecs.BOM_UTF8) else 0
     if raw.startswith(NRBF_MAGIC, offset):
@@ -312,7 +348,7 @@ def parse_payload(raw: bytes, kind: str) -> tuple[str, list[dict], list[str]]:
             raise ValueError("含 NUL 或缺少编码 BOM")
         if head.startswith("<"):
             root = _xml(text, encoding)
-            redacted = _redact(root)
+            redacted = _redact(root, device=device)
             fmt, rows, issues = _xml_payload(root, kind)
             if redacted:
                 issues.append("已隐藏 XML 敏感字段值，如需核对请在本地查看")

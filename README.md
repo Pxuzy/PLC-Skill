@@ -23,9 +23,11 @@
 python -B -X utf8 skills/plc-omron-code-locator/scripts/smc2_query.py "sample.smc2" find "Main"
 python -B -X utf8 skills/plc-omron-code-locator/scripts/smc2_query.py "sample.smc2" get "Main" --type Program --part body
 python -B -X utf8 skills/plc-omron-code-locator/scripts/smc2_query.py "sample.smc2" text "xReady" --scope "Main" --scope-type Program --whole-word
+python -B -X utf8 skills/plc-omron-code-locator/scripts/smc2_query.py "sample.smc2" xref "xReady" --scope "Main" --scope-type Program --full
+python -B -X utf8 skills/plc-omron-code-locator/scripts/smc2_query.py "sample.smc2" ladder "Cycle" --segment 2 --logic --full
 ```
 
-同一工程的多项独立查询可以通过 `batch` 共用一次启动。输入示例和续查方法见 [按范围查询 SMC2](skills/plc-omron-code-locator/references/zip-query-paths.md)。草图仅表示梯形图元素坐标。NRBF 二进制仅识别签名，私有流和受保护的程序体不作解码。
+同一工程的多项独立查询可以通过 `batch` 共用一次启动。取完整记录时加 `--full` 并核对 `coverage.result_complete`。按需导出、驱动参数和续查方法见 [按范围查询 SMC2](skills/plc-omron-code-locator/references/zip-query-paths.md)。梯形图的原始字段与候选逻辑分开返回，后者不代表已验证的连线。NRBF 二进制仅识别签名，私有流和受保护的程序体不作解码。
 
 ## 验证与打包
 
@@ -41,7 +43,7 @@ python -B skills/plc-code-explainer/scripts/validate_template_format.py skills/p
 python -B tools/package_skills.py
 ```
 
-每个 ZIP 只包含一个技能目录。仓库维护文档、评测、测试工程和本地配置均留在包外。定位技能的查询验收方法见 [对照测试](docs/maintenance/locator-evaluation.md)。用合成或经授权的脱敏工程复查成员位置、原文、同名候选和未读取范围。
+每个 ZIP 只包含一个技能目录。仓库维护文档、评测、测试工程和本地配置均留在包外。定位技能按[五项验收标准与对照测试](docs/maintenance/locator-evaluation.md)核查工程成员清点、数据追溯、缺口披露、原文与推断分离、按需读取。清点完整不等于所有内容都已解码。
 
 ## 分支维护
 
