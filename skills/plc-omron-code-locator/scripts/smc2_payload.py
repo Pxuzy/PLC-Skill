@@ -351,13 +351,13 @@ def _ladder(text, kind):
     return fmt, rows, issues
 
 
-def parse_payload(raw: bytes, kind: str, *, device=False) -> tuple[str, list[dict], list[str]]:
+def parse_payload(raw: bytes, kind: str, *, device=False, field=None) -> tuple[str, list[dict], list[str]]:
     """Identify by content first. Positions index decoded characters or original bytes."""
     offset = len(codecs.BOM_UTF8) if raw.startswith(codecs.BOM_UTF8) else 0
     if raw.startswith(NRBF_MAGIC, offset):
-        header = {"location": f"bytes[{offset}:{offset + len(NRBF_MAGIC)}]",
-                  "signature": NRBF_MAGIC.hex().upper()}
-        return "nrbf", [header], ["NRBF 仅匹配头部签名，未反序列化"]
+        from smc2_nrbf import parse_nrbf
+        rows, issues = parse_nrbf(raw, field)
+        return "nrbf", rows, issues
     try:
         text, encoding = _decode(raw)
         head = text.lstrip()

@@ -575,6 +575,52 @@ class QueryTests(unittest.TestCase):
         self.assertEqual(out["matches"][0]["logic"]["expression"], "Run := Input;")
         self.assertIsNone(out["matches"][-1]["logic"]["expression"])
 
+    def test_logic_network_candidates_and_gaps_are_not_source_or_st_expressions(self):
+        function = {"__type": "F", "Name": "=", "PL": True, "Ix": 3,
+                    "In": [{"__type": "PF", "Arg": "EN"},
+                           {"__type": "PRM", "Arg": "In1", "Type": "INT", "Var": "Step"},
+                           {"__type": "PRM", "Arg": "In2", "Type": "INT", "Var": "INT#5", "Ix": 1}],
+                    "Out": [{"__type": "PF", "Arg": ""}]}
+        coil = {"__type": "ST", "Var": "Ready", "X": 1, "Ix": 2}
+        row = {"CLs": [function, coil], "VLs": [], "LRI": 4, "RRI": 5}
+        bad = dict(row, CLs=[dict(function, Name="UnknownBlock"), coil])
+        self.data[f"s/{uid(4)}.xml"] = json.dumps(row) + json.dumps(bad)
+        plain = self.run_query("ladder", uid(4), "--full")
+        self.assertNotIn("network", plain["coverage"])
+        for cmd in ("ladder", "draw"):
+            result = self.run_query(cmd, uid(4), "--logic", "--full")
+            self.assertEqual(result["coverage"]["network"], {"candidate": 1, "unverified": 1})
+            self.assertEqual(result["coverage"]["logic"], {"unverified": 2})
+            self.assertEqual(result["coverage"]["opened"], 2)
+            self.assertTrue(result["coverage"]["result_complete"])
+            self.assertEqual([m["data"] for m in result["matches"]], [row, bad])
+            first, second = (m["logic"] for m in result["matches"])
+            self.assertIsNone(first["expression"])
+            self.assertEqual(first["network"]["status"], "candidate")
+            self.assertEqual(first["network"]["nodes"][0]["kind"], "comparison")
+            self.assertEqual(second["network"]["status"], "unverified")
+            self.assertNotIn("UnknownBlock", second["network"]["reason"])
+        clipped = self.run_query("ladder", uid(4), "--logic", "--chars", "20", "--segment", "1")
+        self.assertFalse(clipped["coverage"]["result_complete"])
+        self.assertEqual(clipped["coverage"]["network"], {"unverified": 1})
+        self.assertNotIn("nodes", clipped["matches"][0]["logic"]["network"])
+        self.assertNotIn("INT#5", json.dumps(clipped["matches"]))
+        self.data[f"s/{uid(4)}.xml"] += '{"CLs":123}'
+        partial = self.run_query("ladder", uid(4), "--logic", "--full")
+        self.assertEqual(partial["status"], "partial")
+        self.assertEqual(partial["coverage"]["network"], {"unverified": 2})
+        self.assertTrue(all("nodes" not in m["logic"]["network"] for m in partial["matches"]))
+
+    def test_clipped_draw_does_not_reveal_operands_from_hidden_source(self):
+        row = {"CLs": [{"__type": "LD", "X": 0, "Y": 0, "Var": "Start"},
+                       {"__type": "ST", "X": 1, "Y": 0, "Var": "HiddenCoil"}]}
+        self.data[f"s/{uid(4)}.xml"] = json.dumps(row)
+        out = self.run_query("draw", uid(4), "--logic", "--chars", "15")
+        self.assertEqual(out["coverage"]["logic"], {"unverified": 1})
+        self.assertNotIn("HiddenCoil", json.dumps(out))
+        self.assertIsNone(out["matches"][0]["drawing"]["sketch"])
+        self.assertTrue(out["matches"][0]["drawing"]["reason"])
+
     def test_all_parts_never_hide_missing_roles_clips_or_protection(self):
         self.data[f"s/{uid(3)}.xml"] = "<StructuredTextModel><Text>" + "a" * 500001 + "</Text></StructuredTextModel>"
         out = self.run_query("get", "--all", "--part", "both", "--full")
@@ -634,6 +680,41 @@ class QueryTests(unittest.TestCase):
         result = self.run_query("get", "Secret")
         self.assertEqual(result["status"], "encrypted")
         self.assertNotIn("protected-text", json.dumps(result))
+        self.assertEqual(result["evidence"][0]["protection"], "sysmac_data")
+
+    def test_nrbf_fields_scope_status_and_provenance(self):
+        from test_omron_nrbf import START, END, cls, i32, string
+
+        key = f"s/{uid(6)}.dat"
+        raw = START + cls(1, ["Rate", "AuthToken"], bytes([0, 1, 8]), i32(-12) + string(2, "HIDDEN")) + END
+        self.data[key] = raw
+        structure = self.run_query("dat", key, "--full")
+        self.assertEqual(structure["status"], "complete")
+        self.assertEqual(structure["evidence"][0]["nrbf"]["object_count"], 2)
+        self.assertTrue(all("value" not in m["data"] for m in structure["matches"]))
+        self.assertNotIn("HIDDEN", json.dumps(structure))
+        for command in (("get", "Job", "--ext", "dat"), ("dat", key)):
+            out = self.run_query(*command, "--field", "rate")
+            self.assertEqual(out["status"], "complete")
+            self.assertEqual(out["coverage"]["opened"], 1 if command[0] == "dat" else 2)
+            self.assertEqual([s["data"]["value"] for s in out["matches"]], [-12])
+            self.assertNotIn("HIDDEN", json.dumps(out))
+            self.assertEqual(self.run_query(*command, "--field", "signature")["status"], "not_found")
+            redacted = self.run_query(*command, "--field", "token")
+            self.assertEqual(redacted["status"], "partial")
+            self.assertNotIn("HIDDEN", json.dumps(redacted))
+            self.assertTrue(redacted["matches"][0]["data"]["redacted"])
+        self.data[key] += b"HIDDEN"
+        partial = self.run_query("dat", key, "--field", "NoMatch")
+        self.assertEqual((partial["status"], partial["matches"]), ("partial", []))
+        self.assertNotIn("HIDDEN", json.dumps(partial))
+        self.assertEqual(partial["evidence"][0]["nrbf"]["unparsed_bytes"], 6)
+        self.data[key] = raw[:-1]
+        failed = self.run_query("dat", key, "--field", "Rate")
+        self.assertEqual((failed["status"], failed["matches"]), ("unsupported", []))
+        self.assertNotIn("HIDDEN", json.dumps(failed))
+        self.data[f"s/{uid(3)}.xml"] = raw
+        self.assertEqual(self.run_query("text", "Rate", "--scope", uid(3))["status"], "unsupported")
 
     def test_role_reference_conflict(self):
         self.data["s/core.oem"] = self.data["s/core.oem"].replace('name="声明"', f'name="声明" SourcePath="{uid(3)}.xml"')

@@ -3,6 +3,8 @@
 import hashlib
 from collections import Counter
 import json
+import re
+import struct
 import subprocess
 import sys
 import unittest
@@ -14,9 +16,71 @@ from zipfile import ZipFile
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "skills/plc-omron-code-locator/scripts/smc2_query.py"
 SAMPLES = ROOT / "tests/fixtures/omron/work"
+sys.path.insert(0, str(SCRIPT.parent))
+
+from verify_omron_ladder import compare, read_json, segments
 
 
 class PublicProjectTests(unittest.TestCase):
+    def check_dat(self, original, copy, objects):
+        """Cross-check binary fields against bytes, without loading vendor classes."""
+        with ZipFile(original) as archive:
+            entries = {n: archive.read(n) for n in archive.namelist() if n.endswith(".dat")}
+        streams = {n: data for n, data in entries.items() if data.startswith(bytes.fromhex("0001000000FFFFFFFF"))}
+        self.assertEqual(len(streams), 2)
+        proxy, model = sorted(streams, key=lambda name: len(streams[name]))
+        raw = streams[model]
+        jobs = [["dat", name, "--full"] for name in (proxy, model)]
+        keys = ["Size", "CycleUnit_", "StationAddress", "PdoMapping1600/", "SerialNo"]
+        jobs.extend(["dat", model, "--field", key, "--full"] for key in keys)
+        outputs = []
+        for path in (original, copy):
+            proc = subprocess.run([sys.executable, "-B", "-S", str(SCRIPT), str(path), "batch"],
+                                  input=json.dumps(jobs).encode(), capture_output=True, timeout=30)
+            self.assertFalse(proc.stderr)
+            result = json.loads(proc.stdout)
+            self.assertEqual(result["coverage"]["opened"], 2)
+            self.assertEqual(result["coverage"]["read_bytes"], sum(map(len, streams.values())))
+            self.assertEqual(len(result["results"]), len(jobs))
+            outputs.append(result)
+        self.assertTrue(outputs[0] == outputs[1], "DAT responses differ")
+        results = outputs[0]["results"]
+        for name, out, count in zip((proxy, model), results, (1, objects)):
+            self.assertTrue(out["coverage"]["result_complete"] and out["status"] == "complete")
+            entry, = out["evidence"]
+            head = entry["nrbf"]
+            self.assertEqual((head["object_count"], head["unparsed_bytes"]), (count, 0))
+            self.assertEqual(streams[name][head["stream_end"] - 1], 11)
+            self.assertEqual(head["stream_end"] + head["tail_bytes"], len(streams[name]))
+            self.assertTrue(all("value" not in m["data"] and "attributes" not in m["data"] for m in out["matches"]))
+        # Parse the trailer backwards from the UTF-16LE label, independent of the runtime reader.
+        self.assertTrue(raw.endswith("@@@EcatMdelSourceFileInfo@@@".encode("utf-16le")))
+        n, = struct.unpack_from("<I", raw, len(raw) - 60)
+        second = ElementTree.fromstring(raw[-60 - n:-60])
+        m = int(second.find("PartInformation").attrib["Size"])
+        self.assertEqual(ElementTree.fromstring(raw[-60 - n - m:-60 - n]).tag, "EcatProjectEsiData")
+        self.assertEqual(head["ecat_footer"]["xml_bytes"], [m, n])
+        self.assertEqual(len(raw) - head["stream_end"], 60 + m + n)
+        self.assertEqual(results[2]["matches"][0]["data"]["attributes"], {"Size": str(m)})
+        for out, count in zip(results[3:6], (6, 2 if objects > 15 else 0, 12 if objects > 15 else 0)):
+            self.assertTrue(out["coverage"]["result_complete"])
+            self.assertEqual(len(out["matches"]), count)
+            for match in out["matches"]:
+                item = match["data"]
+                a, b = map(int, re.findall(r"\d+", item.get("value_location", item["location"])))
+                if item["type"] == "String":
+                    self.assertEqual(raw[a], 6)
+                    self.assertEqual(raw[a + 5], b - a - 6)
+                    value = raw[a + 6:b].decode("utf-8")
+                else:
+                    value, = struct.unpack({"Boolean": "<?", "UInt16": "<H", "UInt32": "<I"}[item["type"]],
+                                           raw[a:b])
+                self.assertTrue(value == item["value"], "Field does not match its byte range")
+        masked = results[-1]
+        self.assertEqual(masked["status"], "partial" if objects > 15 else "not_found")
+        self.assertEqual(len(masked["matches"]), 2 if objects > 15 else 0)
+        self.assertTrue(all(x["data"]["redacted"] and "value" not in x["data"] for x in masked["matches"]))
+
     def check_sources(self, archive, oem, code):
         """Independent oracle for these three pinned layouts, not a general SMC2 parser."""
         formats, expected = {}, {}
@@ -78,7 +142,7 @@ class PublicProjectTests(unittest.TestCase):
             self.assertTrue(value == expected.pop((member, loc)), "Source or location differs")
 
     def check_pair(self, name, digest, device, model, *, programs, blocks, tasks, bodies, tables,
-                   queries, protected=0):
+                   queries, protected=0, model_objects=15):
         original = SAMPLES / name
         if not original.parent.exists():
             self.skipTest("Optional project not installed: " + original.stem)
@@ -132,10 +196,19 @@ class PublicProjectTests(unittest.TestCase):
         self.assertTrue(Counter((m["member"], m["size"]) for m in inventory["matches"]) == Counter(files))
         with ZipFile(original) as archive:
             self.check_sources(archive, oem, results["all_code"])
+        self.check_dat(original, copy, model_objects)
         for key, (_, status, count) in jobs.items():
             result = results[key]
             self.assertEqual(result["status"], status, key)
             self.assertEqual(result["coverage"]["total_matches"], count, key)
+            if key == "logic":
+                reference = read_json(SAMPLES.parent / "factory-ld-reference.json")
+                report = compare(segments(result), reference)
+                self.assertEqual(report["counts"], {"matched": 15, "missing": 472})
+                self.assertEqual(report["status"], "incomplete")
+                self.assertEqual(result["coverage"]["network"], {"candidate": 486, "unverified": 1})
+                self.assertEqual(result["coverage"]["opened"], results["rungs"]["coverage"]["opened"])
+                self.assertTrue(result["coverage"]["result_complete"])
             if key == "all_code":
                 cov = result["coverage"]
                 self.assertEqual(cov["unread_targets"], protected)
@@ -157,6 +230,45 @@ class PublicProjectTests(unittest.TestCase):
         self.assertTrue(variables["search_complete"])
         self.assertEqual(variables["target_entities"], tables)
         return {key: result["matches"] for key, result in results.items()}
+
+    def check_networks(self, matches):
+        """Check sources and parent sets independently under the stated grid assumption."""
+        counts, gaps = Counter(), []
+        for match in matches:
+            source, graph = match["data"], match["logic"]["network"]
+            cells, lines = source["CLs"], source["VLs"]
+            if graph["status"] != "candidate":
+                self.assertEqual(graph["status"], "unverified")
+                self.assertTrue(graph["reason"] and not graph.get("nodes") and not graph.get("edges"))
+                gaps.append((len(cells), len(lines)))
+                continue
+            self.assertTrue(graph["assumptions"] and graph["terminals"])
+            self.assertEqual(len(graph["nodes"]), len(cells))
+            self.assertEqual(len(graph["edges"]), len(cells) + len(lines))
+            # Two rows touch the same junction iff every intervening unit is wired.
+            vertical = {(v["X"], v.get("Y", 0)) for v in lines}
+            for i, (node, raw) in enumerate(zip(graph["nodes"], cells)):
+                field = f"CLs[{i}]"
+                self.assertEqual(node["field"], field)
+                x, y = raw.get("X", 0), raw.get("Y", 0)
+                parents = [f"CLs[{j}]" for j, prev in enumerate(cells)
+                           if prev.get("X", 0) + 1 == x and prev["__type"] != "ST"
+                           and all((x, k) in vertical for k in range(*sorted((prev.get("Y", 0), y))))]
+                self.assertCountEqual(node["inputs"], parents)
+                counts.update(nodes=1, inputs=len(parents))
+                if raw["__type"] not in ("F", "FB"):
+                    continue
+                self.assertTrue(node["name"] == raw["Name"] and node.get("instance") == raw.get("Var"))
+                pairs = [(d, j, p) for d in ("In", "Out") for j, p in enumerate(raw[d])]
+                self.assertEqual(len(node["pins"]), len(pairs))
+                counts.update(calls=1, pins=len(pairs))
+                for actual, (direction, j, pin) in zip(node["pins"], pairs):
+                    self.assertTrue(actual["field"] == f"{field}.{direction}[{j}]")
+                    self.assertTrue(actual["direction"] == direction and actual["arg"] == pin["Arg"])
+                    self.assertTrue(actual["type"] == pin["__type"] and actual.get("value") == pin.get("Var"))
+                    self.assertTrue(actual.get("data_type") == pin.get("Type"))
+        self.assertCountEqual(gaps, [(187, 43)])
+        self.assertEqual(counts, {"nodes": 1548, "inputs": 1083, "calls": 793, "pins": 3174})
 
     def test_factory(self):
         rows = self.check_pair(
@@ -202,6 +314,7 @@ class PublicProjectTests(unittest.TestCase):
                 self.assertTrue(logic["reason"] and logic["expression"] is None)
         self.assertEqual(Counter(m["logic"]["status"] for m in rows["logic"]),
                          {"candidate": 146, "unverified": 341})
+        self.check_networks(rows["logic"])
         self.assertEqual(Counter(m["format"] for m in rows["all_code"]),
                          {"ladder": 487, "st": 12, "slwd": 1002})
         cells = [cell for m in rows["logic"] for cell in m["data"]["CLs"]]
@@ -252,7 +365,7 @@ class PublicProjectTests(unittest.TestCase):
         rows = self.check_pair(
             "03-Motion/Simumatik_Introduction_to_Motion_Control.smc2",
             "ba18491909424973d833a98ac611bd1dd10ee219f623771f5ccc8f3dddadb2ac",
-            "834656e5", "NX102", programs=4, blocks=2, tasks=1, bodies=6, tables=7,
+            "834656e5", "NX102", programs=4, blocks=2, tasks=1, bodies=6, tables=7, model_objects=1069,
             queries={
                 "MC_Axis1": ("get MC_Axis1 --field NexAxisAxisNumber", "complete", 6),
                 "MC_Axis2": ("get MC_Axis2 --field NexAxisAxisNumber", "complete", 6),

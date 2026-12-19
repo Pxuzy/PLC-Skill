@@ -179,16 +179,36 @@ def arguments(argv=None, *, option_error=None):
                    help="var: match the declaration name (N) exactly, ignoring case")
     p.add_argument("--part", choices=("body", "variables", "both"))
     p.add_argument("--ext", type=str.casefold, choices=sorted(PAYLOADS))
-    p.add_argument("--field", help="filter configuration XML records by node, attribute or text")
+    p.add_argument("--field", help="XML: node/attribute/text; NRBF: class or field name (show safe values)")
     p.add_argument("--segment", type=int, help="one-based Ladder segment number per body")
     p.add_argument("--logic", action="store_true", help="ladder/draw: conservative network interpretation")
+    p.add_argument("--ask-zip-password", action="store_true", default=argparse.SUPPRESS,
+                   help="prompt locally for traditional ZIP encryption only, never a Sysmac password")
+    p.add_argument("--authorized-copy", type=Path, default=argparse.SUPPRESS, metavar="COPY.smc2",
+                   help="query a readable Sysmac export only after matching both OEM trees")
     p.add_argument("--full", action="store_true", help="collect all matching records in one bounded pass")
     p.add_argument("--export", metavar="NEW.json", help="write a full scoped result to a new local JSON file")
     p.add_argument("--limit", type=int, help="records per page: 1..500 (default 40)")
     p.add_argument("--offset", type=int, default=0, help="zero-based start; resume at coverage.next_offset")
     p.add_argument("--chars", type=int, help="text or structured record characters: 1..500000 (default 3000)")
     argv = sys.argv[1:] if argv is None else argv
+    # Never echo an accidentally supplied secret in argparse diagnostics.
+    for i, arg in enumerate(argv):
+        if (arg.casefold().startswith(("--password", "--zip-password"))
+                or (arg.casefold().startswith("--ask-zip-password") and
+                    (arg != "--ask-zip-password" or i + 1 < len(argv) and not argv[i + 1].startswith("--")))):
+            p.error("不接收明文密码；--ask-zip-password 是无参数的本机交互开关")
     a = p.parse_args(argv)
+    if option_error and (hasattr(a, "authorized_copy") or hasattr(a, "ask_zip_password")):
+        option_error("批量子查询不接受交互授权或外部副本，请单独查询")
+    if hasattr(a, "authorized_copy") and (a.command not in ("get", "var", "text", "xref", "ladder", "draw")
+                                         or hasattr(a, "ask_zip_password")):
+        p.error("--authorized-copy 仅适用于独立的正文或变量查询，不与 ZIP 授权混用")
+    if hasattr(a, "authorized_copy"):
+        win = PureWindowsPath(a.authorized_copy)
+        if (a.authorized_copy.suffix.casefold() not in (".smc2", ".zip") or win.drive.startswith("\\\\")
+                or win.is_reserved() or any(":" in s for s in win.parts if s != win.anchor)):
+            p.error("授权副本必须为本地 .smc2 或 .zip 文件")
     if a.export is not None:
         if option_error is not None:
             option_error("批量子查询不能写文件，请单独使用 --export")
@@ -228,7 +248,7 @@ def arguments(argv=None, *, option_error=None):
     if a.whole_word and a.command not in ("var", "text"):
         p.error("--whole-word 仅用于 var 或 text")
     if any(not t.strip() for t in a.terms) or any(v is not None and not v.strip()
-                                                for v in (a.scope, a.scope_type, a.type)):
+                                                for v in (a.scope, a.scope_type, a.type, a.field)):
         p.error("查询条件不能为空")
     if a.command in ("var", "text", "xref") and bool(a.scope) == a.all:
         p.error("选择 --scope 对象 或 --all 指定搜索范围")
@@ -279,6 +299,7 @@ class Query:
                     "identity": None, "location": None, "matches": [], "evidence": [],
                     "coverage": self.cov}
         self.out["query"].pop("export", None)
+        self.out["query"].pop("authorized_copy", None)
         self.remaining = MAX_FULL_BYTES
         self.detail_bytes = MAX_DETAILS_BYTES
         self.issues = Counter()
@@ -311,7 +332,7 @@ class Query:
             item["candidates"] = candidate_summary(candidates, budget)
         self.detail(self.cov["skipped"], item)
 
-    def emit(self, record):
+    def emit(self, record, *, serialized=None):
         pos = self.cov["total_matches"]
         self.cov["total_matches"] += 1
         if pos < self.args.offset or self.cov.get("output_limited"):
@@ -323,10 +344,17 @@ class Query:
             record = {**record, "identity": record}
         if "data" in record:
             original = record["data"]
-            record["data"] = self.limit_data(record)
+            record["data"] = self.limit_data(record, serialized)
             if record["format"] == "ladder" and not self.role:
                 # A source field named "truncated" is not a trusted preview flag.
                 record["data_truncated"] = record["data"] is not original
+                if self.args.command == "draw":
+                    drawing = {"sketch": None, "topology": "unverified"}
+                    if record["data_truncated"]:
+                        drawing["reason"] = "请补取完整原段后查看草图"
+                    else:
+                        drawing["sketch"] = draw_segment(original)
+                    record["drawing"] = drawing
             if getattr(self.args, "xref", False):
                 from smc2_xref import classify
                 classify(record["data"])
@@ -342,10 +370,10 @@ class Query:
             self.remaining -= size
         self.out["matches"].append(record)
 
-    def limit_data(self, record):
+    def limit_data(self, record, serialized=None):
         data = record["data"]
         plain = record["format"] == "st" or self.args.command == "text"
-        value = data["text"] if plain else json.dumps(data, ensure_ascii=False)
+        value = data["text"] if plain else serialized or json.dumps(data, ensure_ascii=False)
         total, limit = len(value), self.args.chars
         if plain and data.get("occurrences_truncated"):
             self.cov["occurrences_truncated"] = True
@@ -457,9 +485,20 @@ class Query:
             self.issue(error_status(exc), error_reason(exc), entity, name, "read_failed")
             return
         device = PurePosixPath(name).suffix[1:].casefold() in DRIVE_EXT
-        fmt, rows, warnings = parse_payload(raw, kind, device=device)
+        fmt, rows, warnings = parse_payload(raw, kind, device=device, field=a.field)
+        binary = fmt == "nrbf"
+        if binary:
+            header = rows[0]
+            decoded = "stream_end" in header
+            # The header is evidence, never a positive field hit.
+            if a.field:
+                rows = rows[1:]
         stats = {"member": name, "format": fmt, "size": len(raw), "sha256": sha256(raw).hexdigest(),
                  "records": len(rows)}
+        if binary:
+            stats["nrbf"] = header
+        if fmt == "encrypted":
+            stats["protection"] = "sysmac_data"
         if fmt == "ladder":
             stats.update(elements=dict(Counter(str(c.get("__type", "?"))
                                                for row in rows for c in row["data"]["CLs"])),
@@ -470,7 +509,11 @@ class Query:
         if (self.role or (a.command == "get" and a.all)) and fmt == "empty" and not warnings:
             self.cov["empty_targets"] += 1
             return
-        if fmt in ("unknown", "nrbf", "encrypted", "empty"):
+        if fmt == "encrypted":
+            self.issue("encrypted", "Sysmac 数据保护：在 Sysmac Studio 中授权并导出可读副本，ZIP 密码不适用",
+                       entity, name)
+            return
+        if fmt in ("unknown", "empty") or (binary and not decoded):
             state = {"unknown": "unsupported", "nrbf": "unsupported"}.get(fmt, fmt)
             if self.role and fmt == "empty":
                 state = "partial"
@@ -478,6 +521,9 @@ class Query:
                 self.issue(state, warning, entity, name, "parse_failed" if fmt == "unknown" else state)
             if fmt != "nrbf" or a.command != "dat":
                 return
+        elif binary:
+            for warning in warnings:
+                self.issue("partial", warning, entity, name, "partial_parse")
         elif warnings:
             for warning in warnings:
                 if isinstance(warning, DeclarationIssue):
@@ -514,26 +560,29 @@ class Query:
             if a.segment and a.segment != row.get("segment"):
                 continue
             data = row["data"] if fmt == "ladder" and not self.role else row
-            if a.field and a.field.casefold() not in json.dumps(data, ensure_ascii=False).casefold():
+            if a.field and not binary and a.field.casefold() not in json.dumps(data, ensure_ascii=False).casefold():
                 continue
             match = {"identity": identity(entity) if entity else None, "member": name,
                      "location": row["location"], "format": fmt, "data": data}
             if fmt == "ladder":
                 match["segment"] = row["segment"]
+            serialized = None
             if a.logic:
-                from smc2_logic import analyze_segment
+                from smc2_logic import analyze_segment, unverified
+                # Count the same analyses that can be returned, even off-page.
+                serialized = json.dumps(data, ensure_ascii=False)
                 if warnings:
-                    analysis = {"status": "unverified", "topology": "unverified",
-                                "reason": "载荷解析有缺口", "expression": None}
+                    analysis = unverified("载荷解析有缺口")
+                elif len(serialized) > a.chars:
+                    analysis = unverified("原段预览不完整，请先补取原段再核对候选网络")
                 else:
                     analysis = analyze_segment(data)
                 self.cov["logic"][analysis["status"]] += 1
+                self.cov["network"][analysis["network"]["status"]] += 1
                 match["logic"] = analysis
-            if a.command == "draw":
-                match["drawing"] = {"sketch": draw_segment(data), "topology": "unverified"}
             if count_source and "unique_source_records" in self.cov:
                 self.cov["unique_source_records"] += 1
-            self.emit(match)
+            self.emit(match, serialized=serialized)
         if self.role or (a.command == "get" and a.all):
             self.cov["partial_targets" if warnings else "searched_targets"] += 1
 
@@ -620,6 +669,7 @@ class Query:
         a = self.args
         if a.logic:
             self.cov["logic"] = Counter()
+            self.cov["network"] = Counter()
         self.cov["members"] = len(self.project.members)
         if a.command in ("members", "dat", "config"):
             return self.member_query()
@@ -693,9 +743,40 @@ class Query:
             for name in names:
                 self.payload(name, e)
 
-    def run(self, project=None):
+    def _authorized(self):
+        """Do not splice plaintext into the original or claim the two versions are equal."""
+        from smc2_index import check_export
+
+        original = Project(self.args.archive)
+        copy = Project(self.args.authorized_copy)
         try:
-            with (Project(self.args.archive) if project is None else nullcontext(project)) as self.project:
+            with original, copy:
+                proof = check_export(original, copy, self.args.oem)
+                child = argparse.Namespace(**vars(self.args))
+                del child.authorized_copy
+                child.archive = copy.path
+                result = Query(child).run(project=copy)
+                result["source"] = proof
+        except (OSError, ValueError, RecursionError):
+            self.issue("error", "无法确认原工程与授权副本的 OEM 归属，未读取正文。请核实版本或单独查询可读副本",
+                       code="copy_not_verified")
+            self.cov.update(returned=0, result_complete=False, issues=dict(self.issues))
+            result = self.out
+            result["status"] = "error"
+        # Count both OEM reads even when a mismatched pair was rejected.
+        cov = result["coverage"]
+        cov["opened"] = len(original.total_reads) + len(copy.total_reads)
+        cov["original_index_bytes"] = sum(original.total_reads.values())
+        cov["read_bytes"] = cov["original_index_bytes"] + sum(copy.total_reads.values())
+        return result
+
+    def run(self, project=None):
+        if hasattr(self.args, "authorized_copy"):
+            return self._authorized()
+        try:
+            ctx = nullcontext(project) if project is not None else Project(
+                self.args.archive, ask_zip=getattr(self.args, "ask_zip_password", False))
+            with ctx as self.project:
                 self.project.begin_query()
                 self.out["query"]["archive"] = "directory" if self.project.is_directory else "file"
                 if self.args.command == "xref":
@@ -763,7 +844,8 @@ def export_json(args, result):
         resolved = target.resolve()
         if resolved.as_posix().startswith("//"):
             return {"status": "error", "error": "请将结果导出到本地目录"}
-        if args.archive.is_dir() and args.archive.resolve() in resolved.parents:
+        if any(source.is_dir() and source.resolve() in resolved.parents
+               for source in (args.archive, getattr(args, "authorized_copy", None)) if source is not None):
             return {"status": "error", "error": "导出文件必须位于解包工程目录之外"}
         result["query"].pop("export", None)
         data = (json.dumps(result, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
@@ -773,6 +855,7 @@ def export_json(args, result):
         return {"status": "error", "error": "导出失败，请核对本地新文件名和权限，已存在的文件不会覆盖"}
     cov = result["coverage"]
     return {"status": result["status"], "exported": True, "bytes": len(data),
+            **({"source": result["source"]} if "source" in result else {}),
             "sha256": sha256(data).hexdigest(),
             "coverage": {k: v for k, v in cov.items() if k not in
                          ("opened_paths", "term_summary", "skipped")}}

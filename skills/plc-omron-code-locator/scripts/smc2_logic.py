@@ -1,23 +1,28 @@
-"""Bounded candidate circuits for plain contact/coil rungs; never a wiring assertion."""
+"""Bounded ladder power-flow candidates. No execution, symbol binding or verified wiring."""
 
 from collections import defaultdict
 import re
 
+from smc2_calls import describe_call
 
-# Literal variable references only. Do not interpolate arbitrary expressions into ST.
+
+# Never interpolate arbitrary source text (including call arguments) into expressions.
 _VAR = re.compile(r"(?:[^\W\d]\w*(?:\[\d+\])?)(?:\.[^\W\d]\w*(?:\[\d+\])?)*")
-_KEYS = {"LD": {"Var", "Not"}, "HL": set(), "ST": {"Var"}}
+_KEYS = {"LD": {"Var", "Not"}, "HL": set(), "ST": {"Var", "S", "RS"}}
 _COMMON = {"__type", "Ix", "X", "Y"}
+_COILS = {"coil", "set", "reset"}
+_ACTIONS = {"move", "arithmetic", "conversion", "user_block"}
 _MAX_ITEMS = 80
 _MAX_EXPR = 2048
 
 
-def _reject(reason):
-    return {"status": "unverified", "topology": "unverified", "reason": reason, "expression": None}
+def unverified(reason):
+    return {"status": "unverified", "topology": "unverified", "reason": reason, "expression": None,
+            "network": {"status": "unverified", "reason": reason}}
 
 
 def _compact(cells, lines, row):
-    """Recognize only the observed single-column layout with omitted axes."""
+    """Legacy single-column layout: up to three contacts and one ordinary coil."""
     height = len(cells) - 1
     if not (height in (1, 2, 3) and len(lines) == height - 1
             and row.get("LRI") == len(cells) and row.get("RRI") == len(cells) + 1):
@@ -25,62 +30,119 @@ def _compact(cells, lines, row):
     for y, item in enumerate(cells[:-1]):
         if item["__type"] != "LD" or "X" in item or item.get("Y") != (y or None):
             return False
-    return (cells[-1]["__type"] == "ST" and cells[-1].get("X") == 1 and "Y" not in cells[-1]
+    return (cells[-1]["__type"] == "ST" and not {"S", "RS"}.intersection(cells[-1])
+            and cells[-1].get("X") == 1 and "Y" not in cells[-1]
             and all(v.get("X") == 1 and v.get("Y") == (y or None) for y, v in enumerate(lines)))
 
 
-def analyze_segment(row: dict) -> dict:
-    """Trace single-output LD/HL/ST grid candidates, retaining source-array indices."""
+def _check_indices(cells, lines, row, missing):
+    """Validate stated indices even on full grids. Only infer zeros on known layouts."""
+    indexed = [c for c in cells if c["__type"] != "HL"]
+    indexed.extend(p for c in cells for side in ("In", "Out")
+                   for p in c.get(side, []) if p["__type"] == "PRM")
+    if not any("Ix" in obj for obj in indexed + lines) and _compact(cells, lines, row):
+        return "按单列触点模式假设省略的 X/Y 为零"
+    if any(c["__type"] == "HL" and "Ix" in c for c in cells):
+        raise ValueError("横线索引不符合已知布局")
+    count = len(indexed)
+    for key, expected in (("LRI", count), ("RRI", count + 1)):
+        if (missing or key in row) and row.get(key) != expected:
+            raise ValueError("图元与参数数量不符合母线索引")
+    indices = [obj.get("Ix", 0) for obj in indexed if missing or "Ix" in obj]
+    if len(set(indices)) != len(indices) or any(i >= count for i in indices):
+        raise ValueError("图元与参数索引重复或越界")
+    # Each continuous vertical run occupies one index, not one index per piece.
+    runs = []
+    previous = None
+    for v in sorted(lines, key=lambda a: (a.get("X", 0), a.get("Y", 0))):
+        x, y, ix = v.get("X"), v.get("Y", 0), v.get("Ix")
+        if x is None or (missing and ix is None):
+            raise ValueError("竖线缺少列号或分组索引")
+        if previous != (x, y - 1):
+            runs.append(ix)
+        elif ix != runs[-1]:
+            raise ValueError("同一竖线分组的索引不一致")
+        previous = (x, y)
+    labels = [ix for ix in runs if ix is not None]
+    if len(set(labels)) != len(labels) or any(not count + 2 <= i < count + 2 + len(runs) for i in labels):
+        raise ValueError("竖线分组索引重复或越界")
+    return "按图元、参数、母线及竖线分组的连续索引模式假设省略的 X/Y 为零"
+
+
+def _node(cell, field):
+    typ = cell.get("__type")
+    if typ in ("F", "FB"):
+        try:
+            return describe_call(cell, field)
+        except ValueError as exc:
+            raise ValueError(f"{field} {exc}") from None
+    if not isinstance(typ, str) or typ not in _KEYS or cell.keys() - _COMMON - _KEYS[typ]:
+        raise ValueError(f"{field} 存在未知图元或特殊标记")
+    if typ == "HL":
+        return {"field": field, "kind": "wire"}
+    var = cell.get("Var")
+    if (not isinstance(var, str) or len(var) > 128 or not _VAR.fullmatch(var)
+            or var.upper() in {"TRUE", "FALSE", "AND", "OR", "NOT", "XOR"}):
+        raise ValueError(f"{field}.Var 不是简单标识符")
+    if any(type(cell[k]) is not bool for k in ("Not", "S", "RS") if k in cell):
+        raise ValueError(f"{field} 触点或线圈标记非布尔值")
+    if typ == "LD":
+        return {"field": field, "kind": "contact", "var": var, "negated": cell.get("Not", False)}
+    if cell.get("S") and cell.get("RS"):
+        raise ValueError(f"{field} 线圈 S 与 RS 标记冲突")
+    kind = "set" if cell.get("S") else "reset" if cell.get("RS") else "coil"
+    return {"field": field, "kind": kind, "var": var}
+
+
+def _layout(row):
     cells, lines = row.get("CLs"), row.get("VLs", [])
     if not isinstance(cells, list) or not cells or not isinstance(lines, list):
-        return _reject("缺少有效的 CLs 或 VLs")
+        raise ValueError("缺少有效的 CLs 或 VLs")
     if len(cells) + len(lines) > _MAX_ITEMS:
-        return _reject("段超出候选分析上限")
+        raise ValueError("段超出候选分析上限")
     if row.keys() - {"CLs", "VLs", "LRI", "RRI", "CMT"}:
-        return _reject("存在未识别的段字段")
+        raise ValueError("存在未识别的段字段")
     for name in ("LRI", "RRI"):
         if name in row and (type(row[name]) is not int or row[name] < 0):
-            return _reject("母线字段无效")
+            raise ValueError("母线字段无效")
     if "LRI" in row and row["LRI"] == row.get("RRI"):
-        return _reject("母线字段冲突")
+        raise ValueError("母线字段冲突")
 
-    missing = []
+    missing, nodes = [], []
     for key, items in (("CLs", cells), ("VLs", lines)):
         for i, item in enumerate(items):
-            if not isinstance(item, dict):
-                return _reject("图元格式无效")
             path = f"{key}[{i}]"
+            if not isinstance(item, dict):
+                raise ValueError(f"{path} 图元格式无效")
             for k in ("X", "Y", "Ix"):
                 if k in item and (type(item[k]) is not int or not 0 <= item[k] < 1_000_000):
-                    return _reject(f"{path}.{k} 无效")
+                    raise ValueError(f"{path}.{k} 无效")
                 if k != "Ix" and k not in item:
                     missing.append(f"{path}.{k}")
             if key == "VLs":
                 if item.keys() - {"Ix", "X", "Y"}:
-                    return _reject(f"{path} 存在未知竖线字段")
-                continue
-            typ = item.get("__type")
-            if not isinstance(typ, str) or typ not in _KEYS or item.keys() - _COMMON - _KEYS[typ]:
-                return _reject(f"{path} 非普通触点、横线或线圈，或含特殊标记")
-            if "Not" in item and type(item["Not"]) is not bool:
-                return _reject(f"{path}.Not 非布尔值")
-            if typ != "HL":
-                var = item.get("Var")
-                if (not isinstance(var, str) or len(var) > 128 or not _VAR.fullmatch(var)
-                        or var.upper() in {"TRUE", "FALSE", "AND", "OR", "NOT", "XOR"}):
-                    return _reject(f"{path}.Var 不是简单标识符")
+                    raise ValueError(f"{path} 存在未知竖线字段")
+            else:
+                nodes.append(_node(item, path))
 
     assumptions = ["假设 X/Y 为单位网格，横向自左向右，首列从左母线供电，VLs 向下连接相邻行"]
+    convention = _check_indices(cells, lines, row, missing)
     if missing:
-        if not _compact(cells, lines, row):
-            return _reject("坐标不完整且不符合已观察到的单列触点模式")
-        assumptions.append("仅按单列模式假设省略的 X 为触点列、Y 为首行，未补写原坐标")
+        assumptions.append(convention)
+    if any("pins" in node for node in nodes):
+        assumptions.append("仅按已知签名将 PF 视为通流端，PRM 为数据端；不模拟状态、求值、解释 PL 或推断执行顺序")
+    if any(n["kind"] == "user_block" for n in nodes):
+        assumptions.append("自定义块只核实外部 Enable/Status 通流端和成对 IO，不推断内部逻辑及 Status 值")
+    if any(n["kind"] in ("set", "reset") for n in nodes):
+        assumptions.append("将 S/RS 分别视为置位/复位标记，不推断保持值或写入优先级")
+    return cells, lines, nodes, missing, assumptions
 
-    # Collapse each contiguous vertical run into a junction. A vertical end must
-    # touch a cell: a dangling line must not silently create a new path.
+
+def _geometry(cells, lines):
+    """Build unit edges and collapse each connected vertical run into one junction."""
     links = {(v["X"], v.get("Y", 0)) for v in lines}
     if len(links) != len(lines):
-        return _reject("竖线重复")
+        raise ValueError("竖线重复")
 
     def junction(x, y):
         while (x, y - 1) in links:
@@ -91,53 +153,102 @@ def analyze_segment(row: dict) -> dict:
     for i, cell in enumerate(cells):
         x, y = cell.get("X", 0), cell.get("Y", 0)
         if (x, y) in grid:
-            return _reject("横向元件坐标重叠")
+            raise ValueError("横向元件坐标重叠")
         grid[x, y] = i
         points.update(((x, y), (x + 1, y)))
         edges.append({"field": f"CLs[{i}]", "from": [x, y], "to": [x + 1, y]})
+    right = max(x for x, y in grid)
+    if min(x for x, y in grid) != 0 or any(x <= 0 or x > right for x, y in links):
+        raise ValueError("左母线或竖线边界不明")
     for i, line in enumerate(lines):
         x, y = line["X"], line.get("Y", 0)
         if ((x, y) not in points and (x, y - 1) not in links or
                 (x, y + 1) not in points and (x, y + 1) not in links):
-            return _reject("竖线端点悬空")
+            raise ValueError("竖线端点悬空")
         edges.append({"field": f"VLs[{i}]", "from": [x, y], "to": [x, y + 1]})
+    return grid, edges, junction
 
-    # Column order gives a DAG. Every non-rail junction needs a predecessor,
-    # every non-output needs a successor. Limit expansion before a fan-out.
-    pending = defaultdict(list)
-    left = min(x for x, y in grid)
+
+def _trace(cells, lines, nodes):
+    grid, edges, junction = _geometry(cells, lines)
     right = max(x for x, y in grid)
-    if left != 0 or any(x <= left or x > right for x, y in links):
-        return _reject("左母线或竖线边界不明")
-    output = None
+    incoming, used = defaultdict(list), set()
+    terminals = []
+    # Column order is a graph traversal, not PLC scan order. Only PF outputs
+    # propagate beyond a call; Q/ENO must not be replaced with the input.
     for x, y in sorted(grid):
-        cell = cells[grid[x, y]]
-        typ = cell["__type"]
-        if x == left:
-            expr = ""
-        else:
-            before = pending.get(junction(x, y))
-            if not before:
-                return _reject("分支缺少输入或中间存在缺口")
-            if len(before) > 1 and not all(before):
-                return _reject("存在无触点的直通旁路")
-            if sum(map(len, before)) + 4 * len(before) > _MAX_EXPR:
-                return _reject("候选表达式超出上限")
-            expr = before[0] if len(before) == 1 else "(" + " OR ".join(before) + ")"
-        if typ == "ST":
-            if not expr or x != right or output is not None:
-                return _reject("不是单一末端线圈")
-            output = f"{cell['Var']} := {expr};"
+        node = nodes[grid[x, y]]
+        kind, field = node["kind"], node["field"]
+        at = junction(x, y)
+        before = incoming.get(at, [])
+        if x and not before:
+            raise ValueError(f"{field} 分支缺少输入或中间存在缺口")
+        if before:
+            used.add(at)
+        if kind == "user_block" and (x != right or not before):
+            raise ValueError("自定义块仅支持有直接上游的末列调用")
+        node["inputs"] = [b["field"] for b in before]
+        terms = [b["signal"] for b in before]
+        if len(terms) > 1 and "TRUE" in terms:
+            raise ValueError("存在无触点的直通旁路")
+        if sum(map(len, terms)) + 4 * len(terms) > _MAX_EXPR:
+            raise ValueError("候选表达式超出上限")
+        condition = "(" + " OR ".join(terms) + ")" if len(terms) > 1 else (terms[0] if terms else "TRUE")
+        node["condition"] = condition
+        if kind in _COILS:
+            if condition == "TRUE" or x != right:
+                raise ValueError(f"{field} 缺少条件或线圈不在末列")
+            terminals.append(field)
             continue
-        if typ == "LD":
-            term = ("NOT " if cell.get("Not") else "") + cell["Var"]
-            expr = term if not expr else f"({expr} AND {term})"
-        pending[junction(x + 1, y)].append(expr)
-    if not output:
-        return _reject("缺少普通触点或输出线圈")
+        if kind == "contact":
+            term = ("NOT " if node["negated"] else "") + node["var"]
+            signal = term if condition == "TRUE" else f"({condition} AND {term})"
+        elif kind == "wire":
+            signal = condition
+        else:
+            signal = "@" + node["flow_out"]
+        if len(signal) > _MAX_EXPR:
+            raise ValueError("候选表达式超出上限")
+        node["signal"] = signal
+        incoming[junction(x + 1, y)].append(node)
+
+    if any(junction(v["X"], v.get("Y", 0)) not in used for v in lines):
+        raise ValueError("竖线未连接有效的输入与输出")
+    # A shorter action branch may have trailing horizontal padding to the
+    # right rail. A contact, comparison or free wire alone is not an action.
+    for at in sorted(incoming.keys() - used):
+        end = incoming[at]
+        if len(end) != 1 or at[0] != right + 1:
+            raise ValueError("存在未接至输出的支路")
+        x, y = at
+        last = end[0]
+        while last["kind"] == "wire" and x > 1:
+            x -= 1
+            if len(last["inputs"]) != 1 or (x - 1, y) not in grid:
+                raise ValueError("末端横线归属不明")
+            last = nodes[grid[x - 1, y]]
+        if last["kind"] not in _ACTIONS:
+            raise ValueError("缺少可确认的末端指令或线圈")
+        terminals.append(last["field"])
+    return edges, terminals
+
+
+def analyze_segment(row: dict) -> dict:
+    """Report wiring candidates separately from the stricter, plain-coil ST subset."""
+    try:
+        cells, lines, nodes, missing, assumptions = _layout(row)
+        edges, terminals = _trace(cells, lines, nodes)
+    except ValueError as exc:
+        return unverified(str(exc))
+
+    network = {"status": "candidate", "assumptions": assumptions, "missing_coordinates": missing,
+               "nodes": nodes, "edges": edges, "terminals": terminals}
+    coils = [n for n in nodes if n["kind"] == "coil"]
+    if len(coils) != 1 or any(n["kind"] not in ("contact", "wire", "coil") for n in nodes):
+        return {"status": "unverified", "topology": "unverified", "expression": None,
+                "reason": "仅提供候选通流网络，不将调用、特殊线圈或多输出折算为单条 ST", "network": network}
+    output = f"{coils[0]['var']} := {coils[0]['condition']};"
     if len(output) > _MAX_EXPR:
-        return _reject("候选表达式超出上限")
-    if pending.keys() - {junction(x, y) for x, y in grid}:
-        return _reject("存在未接至输出的支路")
+        return unverified("候选表达式超出上限")
     return {"status": "candidate", "topology": "unverified", "expression": output,
-            "assumptions": assumptions, "missing_coordinates": missing, "edges": edges}
+            "assumptions": assumptions, "missing_coordinates": missing, "edges": edges, "network": network}

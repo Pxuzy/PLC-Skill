@@ -17,6 +17,25 @@ MAX_CACHE_BYTES = 128 * 1024**2
 MAX_ENTITIES = 50_000
 
 
+def _prompt_zip():
+    """A local, non-echoing prompt only. Do not fall back to a redirected stream."""
+    import getpass
+    import sys
+    import warnings
+
+    if not sys.stdin or not sys.stdin.isatty():
+        raise ValueError("encrypted ZIP 密码仅可在本地交互终端输入")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            value = getpass.getpass("ZIP 密码（不是 Sysmac 密码，不回显）：").encode("utf-8")
+    except (getpass.GetPassWarning, EOFError, OSError, KeyboardInterrupt, UnicodeError):
+        raise ValueError("encrypted 无法安全输入 ZIP 密码或已取消") from None
+    if not value:
+        raise ValueError("encrypted 已取消 ZIP 读取")
+    return value
+
+
 def _checked_stat(path):
     info = path.lstat()
     if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
@@ -74,15 +93,45 @@ def _entities(root):
     return entities, nodes
 
 
+def check_export(original, copy, oem):
+    """Verify object identities, not plaintext equivalence. Read only the two indexes."""
+    from hashlib import sha256
+    from uuid import UUID
+
+    if original.path == copy.path:
+        raise ValueError("需要不同的授权副本")
+    for project in (original, copy):
+        project.load_oem(oem)
+    if original.oem != copy.oem:
+        raise ValueError("OEM 成员不同")
+
+    def signature(project):
+        return [(e["id"], e["type"], e["subtype"], e["name"], e["DN"], e["parent"])
+                for e in project.entities]
+
+    if signature(original) != signature(copy):
+        raise ValueError("OEM 对象或归属不同")
+    ids = [UUID(e["id"]) for e in original.entities if e["type"] == "PouBody"]
+    if not ids or len(ids) != len(set(ids)) or any(not i.int for i in ids):
+        raise ValueError("程序体身份不明确")
+    return {"kind": "authorized_copy", "object_tree": "matched", "content_equivalence": "unverified",
+            "original_oem_sha256": sha256(original.read(original.oem)).hexdigest(),
+            "copy_oem_sha256": sha256(copy.read(copy.oem)).hexdigest()}
+
+
 class Project:
     """Index names on entry. Only read selected members, once per context."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, ask_zip=False):
         self.path = Path(path).absolute()
+        self.ask_zip = ask_zip
+        self.total_reads = {}
         self._archive = None
         self._open = False
 
     def __enter__(self):
+        self._zip_key = None
+        self._zip_prompted = False
         self.members, self.read_bytes, self.total_reads = {}, {}, {}
         self.oem, self.entities, self.nodes = None, [], []
         self._files, self._cache = {}, {}
@@ -107,6 +156,7 @@ class Project:
 
     def __exit__(self, *args):
         self._open = False
+        self._zip_key = None
         self._cache.clear()
         if self._archive:
             self._archive.close()
@@ -161,12 +211,27 @@ class Project:
     def _open_member(self, name):
         if self._archive:
             info = self._archive.getinfo(name)
-            if info.flag_bits & 0x41:
-                raise ValueError(f"encrypted 加密 ZIP 成员 {name}")
+            if info.flag_bits & 0x40 or info.compress_type == 99:
+                raise ValueError("unsupported 不支持强加密或 AES ZIP，请提供经授权的可读副本")
             if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
                 raise ValueError(f"unsupported 不支持 ZIP 压缩方式 {info.compress_type}")
-            with self._archive.open(info, "r") as stream:
-                yield stream
+            if not info.flag_bits & 1:
+                with self._archive.open(info, "r") as stream:
+                    yield stream
+                return
+            if not self.ask_zip:
+                raise ValueError("encrypted 传统 ZIP 成员加密，请在本地终端加 --ask-zip-password")
+            if not self._zip_prompted:
+                self._zip_prompted = True
+                self._zip_key = _prompt_zip()
+            if self._zip_key is None:
+                raise ValueError("encrypted 本次 ZIP 授权未成功，未重试")
+            try:
+                with self._archive.open(info, "r", pwd=self._zip_key) as stream:
+                    yield stream
+            except (RuntimeError, zipfile.BadZipFile, EOFError, zlib.error):
+                self._zip_key = None
+                raise ValueError("encrypted ZIP 密码不匹配或成员损坏，未重试") from None
             return
 
         path = self.path

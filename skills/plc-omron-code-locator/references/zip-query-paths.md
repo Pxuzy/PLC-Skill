@@ -1,6 +1,6 @@
 # 按范围查询 SMC2
 
-在技能目录用 Python 3.9+ 运行 [smc2_query.py](../scripts/smc2_query.py)，保留同目录的 [索引](../scripts/smc2_index.py)、[载荷解析器](../scripts/smc2_payload.py)、[命中定位](../scripts/smc2_hits.py)、[交叉引用](../scripts/smc2_xref.py)、[梯形图候选分析](../scripts/smc2_logic.py) 和 [批量查询](../scripts/smc2_batch.py)。只用标准库，输出 UTF-8 JSON。`-S` 跳过第三方启动配置，解释器不支持时可去掉该参数。
+在技能目录用 Python 3.9+ 运行 [smc2_query.py](../scripts/smc2_query.py)，保留整个 `scripts/` 目录。只用标准库，输出 UTF-8 JSON。`-S` 跳过第三方启动配置，解释器不支持时可去掉该参数。
 
 以下命令各自独立。已知目标时直接查，目录、索引和载荷由脚本按需读取。只在对象不明确时先查候选。
 
@@ -66,7 +66,31 @@ python -B -S -X utf8 scripts/smc2_query.py "demo.smc2" config "drive1.param" --f
 
 `draw` 的 `matches[].drawing.sketch` 只保留有 X/Y 的元素，横线写作 `---`，竖线写作 `|`。草图最多显示 8 列、16 行，每种数组最多检查前 80 个元素，省略项由草图末尾说明。`drawing.topology=unverified`，真实连接须结合原始图元和可靠参照核验。
 
-`ladder` 或 `draw` 加 `--logic` 时，派生结果放在 `matches[].logic`，不从原文同名字段取值。`coverage.logic` 分列所选段的状态数量。`candidate` 返回候选表达式、假设、缺失坐标及边到原始图元的映射；`unverified` 返回原因，`expression=null`。两种状态的 `topology` 均为 `unverified`。需要原始数据时以 `ladder --full` 的 `data` 为准，不把候选式当成源代码。
+只查原段无需 `--logic`。要追踪某个输出，优先 `ladder "<程序体ID>" --segment 2 --logic --full`。`ladder` 和 `draw` 的派生结果都在 `matches[].logic`。整段原文被截短时不返回网络或草图，先补取原段。
+
+| 检查项 | 含义 |
+|---|---|
+| `logic.network.status` | `candidate` 表示在列明的假设下能构建通流关系；`unverified` 时看 `reason`，不补连线。 |
+| `logic.status` | 仅表示是否有普通单线圈的候选 ST 表达式。即使 `expression=null`，仍可能有候选网络。 |
+| `coverage.network`、`coverage.logic` | 分别统计符合筛选的全部段在上述两类分析中的状态，分页前计数；不是正确率。`logic.topology` 始终为 `unverified`。 |
+
+候选网络先看 `terminals`（末端线圈或指令），按 `nodes[].field` 找到对应 `CLs` 项，再沿 `inputs` 逆查直接上游。`condition` 是进入该节点的候选通流条件，左母线起点用 `TRUE` 表示假设供电，不是在线状态。`signal` 表示流向下游的候选信号。`edges` 指回横向图元与竖线；`assumptions` 和 `missing_coordinates` 必须随结论说明。
+
+例如“比较 → TON → MOVE”中，沿 MOVE 的 `condition` 找到 `@CLs[1].Out[0]`，按 TON 节点 `pins` 核实这是 Q，再看 `instance`、PT 和 TON 的输入条件。不能把比较为真直接说成 MOVE 已执行，也不能把 ET 的空值说成零。`@` 是脚本的端子引用，不是工程源码。比较项 `predicate` 的左右操作数指向原始输入引脚，不执行运算。
+
+### 与原始梯形图逐段核对
+
+只在有同版 Sysmac Studio 图纸、完整截图或独立基准时验证。用户允许导出后，把下例 JSON 路径换成仓库和工程之外的本地新文件。输出模板到标准输出，请将其另存为 UTF-8 的 `reference.json`。
+
+```sh
+python -B -S -X utf8 scripts/smc2_query.py demo.smc2 ladder Cycle --logic --export actual.json
+python -B -S -X utf8 scripts/verify_omron_ladder.py actual.json --template
+python -B -S -X utf8 scripts/verify_omron_ladder.py actual.json reference.json
+```
+
+1. 模板顺序对应 `actual.json` 的 `matches`，保留成员摘要、程序体内段号和原段摘要。用原始 `data.CLs` 对应图元，核实界面段号起点，不能把跨程序体的序号当段号。
+2. 按图独立填写 `source` 为 `sysmac-studio`。每段的 `inputs[i]` 是第 i 个图元的直接上游下标列表，左母线用空列表；`terminals` 是末端下标列表。下标从 0 起，包含横线。例如触点 0 直连线圈 1 时填 `"inputs":[[],[0]],"terminals":[1]`。不要从脚本的 `logic` 或草图反填。缺图保留两个 null。
+3. [核对脚本](../scripts/verify_omron_ladder.py) 用 `actual`、`reference` 给出从 1 起的结果和基准序号。退出码 0 表示请求范围逐段相符；1 表示存在缺图、待填、版本变化、无法推断、差异或额外基准；2 表示输入无效（包括分页、截断、缺件或单文件超过 20 MiB）。差异看 `inputs_differ` 和 `terminals_differ`。核验不证明基准来源、引脚值、指令内部语义或在线状态。
 
 ## 查配置
 
@@ -74,9 +98,24 @@ python -B -S -X utf8 scripts/smc2_query.py "demo.smc2" config "drive1.param" --f
 
 - `get 目标 --ext xml --field 字段名` 查询配置。根节点无直接载荷时再看子实体。大容器先 `find` 选定任务、轴或设备。字段选项对已读记录的序列化文本做子串筛选，仍需核对路径和实际键名。
 - 同 GUID 有多种载荷时，使用 `--ext xml`、`dat`、`model`、`element` 或 `communicationsetting` 指定。书签不参与代码匹配。数据类型与全局表通常看实体自身 ID。
-- `dat 成员路径或文件名前缀` 直接查指定成员，跳过 OEM。单项可读 XML 保留路径和属性。NRBF 仅识别常见 9 字节头并返回签名与偏移，状态为 `unsupported`。不能据此断言字段不存在或已完成二进制解码。
+- `dat 成员路径或文件名唯一前缀` 跳过 OEM。可读 XML 保留路径和属性。NRBF 默认返回结构；查值用 `dat module.dat --field StationAddress --full` 或 `get 对象ID --ext dat --field CycleUnit_`。NRBF 按类名或字段名做不区分大小写的子串筛选，不搜索值；附加 XML 匹配标签名或属性名。类名命中不展开整个对象，头部只作证据，不计作字段命中。
+- 核对 `object_id`、`field`、`location` 及引用值的 `value_location`。值被遮蔽看 `redacted`。查看 `evidence[].nrbf` 中的对象数、流末端、附加 XML 和未解析字节；仅识别签名是 `unsupported`，已读部分有缺口是 `partial`。详见 [二进制支持范围](smc2-format.md#nrbf内层-zip-和私有数据)。
 - 驱动侧文件用 `config 成员路径或文件名唯一前缀`，或用 `get 对象ID --ext param` 按 OEM 归属读取。支持 `param`、`drive`、`driveconn`、`motor`、`pvs`、`conn`、`autotune`、`serial`、`status`、`uslc`，扩展名不分大小写。仅输出可确认的 XML 配置，部分敏感值会遮蔽并报 `partial`。`dat` 只匹配 DAT，`config` 只匹配这十类；用错类别得到 `not_found` 不证明归档无此文件，可先查 `members`。
 - 字段归属、子树和引用未确认时回读有限的 OEM 证据。工具仅匹配 GUID 成员、可核实的 SourcePath/FilePath/URI 路径，不自动跟随运行时链接、外部路径、数据库或内层 ZIP。读取失败或字段格式超出覆盖时，报告实际尝试、可读部分和最小补充材料。
+
+## 受保护工程：先区分保护层
+
+[欧姆龙规格](https://www.ia.omron.com/products/family/3077/specification.html) 与 [Sysmac Studio 操作手册 W504](https://edata.omron.com.au/eData/NJ/W504-E1-35.pdf) 分别说明工程文件保护与程序、函数、功能块的数据保护。两层可用不同密码。只让用户在本机官方软件中输入对应密码，不把密码发给模型、放入命令行或写到文件。
+
+- `EncryptedFile` 是 Sysmac 数据保护，不是 ZIP 加密。只报告受保护位置和缺口。用户有相应授权且允许导出时，在工作副本上通过 Sysmac Studio 的正式功能另存可读工程，保留原件。临时允许显示不保证另存后可读；库或受限对象可能仍不能导出。不能导出时只核实可读内容。
+- 有原件与可读副本时可用下面的单查命令。脚本校验两边选定的 OEM 成员名、对象顺序、标识、层级及程序体 ID 唯一性，只从副本取数据。`source.kind` 为 `authorized_copy`；`content_equivalence` 仍为 `unverified`。不把副本内容当成原件已解密。若原件索引不可读或另存改变了标识，配对失败，可直接把可读副本作为独立输入。
+
+```sh
+python -B -S -X utf8 scripts/smc2_query.py original.smc2 get Main --part body --authorized-copy readable.smc2 --full
+```
+
+- 仅传统 ZIP 成员加密（ZipCrypto，Stored 或 Deflate）可在本机交互终端的单查命令末尾加 `--ask-zip-password`。首次需要时隐藏提示一次，按 UTF-8 输入，取消或失败不重试；不接受管道输入，不支持 AES 或强加密 ZIP。ZIP 授权不能解除 Sysmac 保护。
+- 两个开关互斥且不能用于 `batch`。`--authorized-copy` 只适用于 `get/var/text/xref/ladder/draw`。可读副本和导出内容视为私有工程数据，不上传、不入库。
 
 ## 同一工程批量查询
 
