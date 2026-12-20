@@ -188,6 +188,8 @@ def arguments(argv=None, *, option_error=None):
                    help="query a readable Sysmac export only after matching both OEM trees")
     p.add_argument("--full", action="store_true", help="collect all matching records in one bounded pass")
     p.add_argument("--export", metavar="NEW.json", help="write a full scoped result to a new local JSON file")
+    p.add_argument("--export-st", metavar="NEW.st", default=argparse.SUPPRESS,
+                   help="get one FunctionBlock: verify and save reconstructed declarations and original ST")
     p.add_argument("--limit", type=int, help="records per page: 1..500 (default 40)")
     p.add_argument("--offset", type=int, default=0, help="zero-based start; resume at coverage.next_offset")
     p.add_argument("--chars", type=int, help="text or structured record characters: 1..500000 (default 3000)")
@@ -209,6 +211,15 @@ def arguments(argv=None, *, option_error=None):
         if (a.authorized_copy.suffix.casefold() not in (".smc2", ".zip") or win.drive.startswith("\\\\")
                 or win.is_reserved() or any(":" in s for s in win.parts if s != win.anchor)):
             p.error("授权副本必须为本地 .smc2 或 .zip 文件")
+    if hasattr(a, "export_st"):
+        if option_error is not None:
+            option_error("批量子查询不能写文件，请单独使用 --export-st")
+        if (a.command != "get" or a.all or a.export is not None or a.offset or a.ext or a.field is not None
+                or a.part not in (None, "both") or (a.type is not None and a.type.casefold() != "functionblock")):
+            p.error("--export-st 仅用于 get 单个 FunctionBlock 的完整声明和正文，不能筛选、续页或同时导出 JSON")
+        if Path(a.export_st).suffix.casefold() != ".st":
+            p.error("--export-st 需要新的 .st 文件名")
+        a.type, a.part, a.full = "FunctionBlock", "both", True
     if a.export is not None:
         if option_error is not None:
             option_error("批量子查询不能写文件，请单独使用 --export")
@@ -217,7 +228,7 @@ def arguments(argv=None, *, option_error=None):
         a.full = True
     option_error = option_error or p.error
     if a.full and (a.limit is not None or a.chars is not None):
-        p.error("--full / --export 自动处理页长和字符数，不可同时指定 --limit、--chars")
+        p.error("--full / --export / --export-st 自动处理页长和字符数，不可同时指定 --limit、--chars")
     if a.full:
         a.chars = MAX_CHARS
     else:
@@ -299,6 +310,7 @@ class Query:
                     "identity": None, "location": None, "matches": [], "evidence": [],
                     "coverage": self.cov}
         self.out["query"].pop("export", None)
+        self.out["query"].pop("export_st", None)
         self.out["query"].pop("authorized_copy", None)
         self.remaining = MAX_FULL_BYTES
         self.detail_bytes = MAX_DETAILS_BYTES
@@ -834,19 +846,10 @@ class Query:
 
 def export_json(args, result):
     """Only a direct CLI request may create a new local result; never overwrite."""
-    target = Path(args.export)
+    from smc2_export import local_target
+
     try:
-        # Reject network/device paths and alternate streams before resolving the path.
-        win = PureWindowsPath(target)
-        if (win.drive.startswith("\\\\") or win.is_reserved()
-                or any(":" in part for part in win.parts if part != win.anchor)):
-            return {"status": "error", "error": "请使用普通本地文件名导出"}
-        resolved = target.resolve()
-        if resolved.as_posix().startswith("//"):
-            return {"status": "error", "error": "请将结果导出到本地目录"}
-        if any(source.is_dir() and source.resolve() in resolved.parents
-               for source in (args.archive, getattr(args, "authorized_copy", None)) if source is not None):
-            return {"status": "error", "error": "导出文件必须位于解包工程目录之外"}
+        target = local_target(args, args.export)
         result["query"].pop("export", None)
         data = (json.dumps(result, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
         with target.open("xb") as stream:
@@ -868,7 +871,10 @@ if __name__ == "__main__":
         result = run_batch(args.archive, sys.stdin.buffer, arguments, Query)
     else:
         result = Query(args).run()
-        if args.export is not None and result["status"] != "error":
+        if hasattr(args, "export_st"):
+            from smc2_export import export_st
+            result = export_st(args, result)
+        elif args.export is not None and result["status"] != "error":
             result = export_json(args, result)
     sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
     print(json.dumps(result, ensure_ascii=False, allow_nan=False))

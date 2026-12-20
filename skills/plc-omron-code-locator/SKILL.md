@@ -1,12 +1,24 @@
 ---
 name: plc-omron-code-locator
-description: 需要在欧姆龙 Omron Sysmac Studio SMC2 工程或其 ZIP 副本中定位程序、变量交叉引用、梯形图、任务、驱动参数或提取原文时使用。
+description: 需要从欧姆龙 Omron Sysmac Studio SMC2 工程或其 ZIP 副本导出 ST 功能块源码、定位程序、变量交叉引用、梯形图、任务、驱动参数或提取原文时使用。
 license: MIT
 ---
 
 # 欧姆龙 SMC2 工程定位
 
 对 SMC2 归档或已解包副本离线只读查询，返回工程内位置和可核实的原文。只提供工程、没有查询目标时先问目标。业务讲解、改程和现场诊断不在范围内。
+
+## 导出单个 ST 功能块（优先）
+
+用户要保存完整 FB 源码文件时，在技能目录直接运行一次。将最后一个参数换成用户允许的、仓库和工程外的本地新文件路径：
+
+```sh
+python -B -S -X utf8 scripts/smc2_query.py "sample.smc2" get "ServoControl" --export-st "../exports/ServoControl.st"
+```
+
+- 不先跑 `--full`，不导出中间 JSON，不手拼声明或复制正文。脚本自动取齐、重建声明、保留原始 ST 正文并回读校验。
+- 退出码 0 且 `exported`、`verified` 都为真：直接交付文件，变量数看 `variables`，正文字符数看 `body_characters`。无需重读源码。声明是重建的，未验证 Sysmac 导入或编译。
+- 失败只报告缺口，不用预览补写。重名时用 `find` 消歧后传完整 ID；其他限制见[本地导出](references/zip-query-paths.md#导出单个-st-功能块)。只问局部逻辑或位置时不写文件，按下表查询。
 
 ## 直接查询
 
@@ -18,7 +30,7 @@ license: MIT
 python -B -S -X utf8 scripts/smc2_query.py "sample.smc2" get "Main" --type Program --part body
 ```
 
-将工程路径换成实际输入。只问位置或几处证据时保留默认小页；明确要完整内容时直接加 `--full`，不必先翻页或猜字符数。大量原文需交付时，经用户允许用 `--export 新文件.json` 代替 `--full`，保存在工程和仓库外的本地目录，只读摘要和必要片段。
+将工程路径换成实际输入。只问位置或几处证据时保留默认小页；需要完整查询记录时直接加 `--full`，不必先翻页或猜字符数。需要 JSON 证据文件时，经用户允许用 `--export 新文件.json` 代替 `--full`，保存在工程和仓库外的本地目录，只读摘要和必要片段。
 
 | 需要的结果 | 查询参数 |
 |---|---|

@@ -5,7 +5,7 @@
 | 技能 | 适用材料与用途 | 示例 |
 |---|---|---|
 | [plc-code-explainer](skills/plc-code-explainer/SKILL.md) | 多品牌可读源码、导出和梯形图，讲解执行条件、读写关系和扫描周期，生成学习手册 | 这段 ST 中条件变假后，为什么输出仍保持上次的值？ |
-| [plc-omron-code-locator](skills/plc-omron-code-locator/SKILL.md) | 欧姆龙 Sysmac Studio SMC2 工程，定位对象、声明、正文和配置，给出证据位置与覆盖范围 | 在这个 SMC2 中找到 FB_Count，只返回声明和原始正文。 |
+| [plc-omron-code-locator](skills/plc-omron-code-locator/SKILL.md) | 欧姆龙 Sysmac Studio SMC2 工程，定位对象、声明、正文和配置，导出单个 ST 功能块 | 把这个 SMC2 中的 FB_Count 导出为 .st 文件。 |
 
 ## 安装
 
@@ -18,6 +18,14 @@
 ## 查询欧姆龙工程
 
 从仓库根目录运行以下示例，把示例路径、对象名和变量名换成实际值。
+
+**要完整 FB 源码文件时只需一条命令**。把输出路径换成仓库和工程外、已有本地目录中的新文件：
+
+```sh
+python -B -S -X utf8 skills/plc-omron-code-locator/scripts/smc2_query.py "sample.smc2" get "ServoControl" --export-st "../exports/ServoControl.st"
+```
+
+脚本读取单个功能块，按变量表重建声明、保留原始 ST 正文，校验后只返回精简摘要，不需要模型解析大 JSON。遇到截断、歧义、受保护或不支持的声明时拒绝交付，不覆盖文件。重建结果未经 Sysmac Studio 导入或编译验证。只查询位置或分析局部逻辑时用下面的命令，不写文件。
 
 ```sh
 python -B -X utf8 skills/plc-omron-code-locator/scripts/smc2_query.py "sample.smc2" find "Main"

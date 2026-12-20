@@ -7,6 +7,7 @@ import re
 import struct
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 from pathlib import Path
 from xml.etree import ElementTree
@@ -22,6 +23,51 @@ from verify_omron_ladder import compare, read_json, segments
 
 
 class PublicProjectTests(unittest.TestCase):
+    def check_st_exports(self, original, blocks, code, protected_blocks):
+        """These pinned FB paths are unique. check_sources already verified raw rows and bodies."""
+        refused = 0
+        with TemporaryDirectory() as temp:
+            for index, block in enumerate(blocks):
+                path = Path(temp) / f"unit{index}.st"
+                proc = subprocess.run([sys.executable, "-B", "-S", "-X", "utf8", str(SCRIPT),
+                                       str(original), "get", block["id"], "--export-st", str(path)],
+                                      capture_output=True, timeout=30)
+                self.assertFalse(proc.stderr)
+                self.assertLess(len(proc.stdout), 512)
+                receipt = json.loads(proc.stdout)
+                prefix = block["path"] + "/"
+                if any(g["identity"]["path"].startswith(prefix) for g in code["coverage"]["skipped"]):
+                    self.assertEqual((proc.returncode, receipt["code"]), (2, "encrypted"))
+                    self.assertFalse(receipt["exported"] or path.exists())
+                    refused += 1
+                    continue
+                self.assertEqual(proc.returncode, 0)
+                self.assertTrue(receipt["verified"] and receipt["exported"])
+                rows = [m for m in code["matches"] if m["identity"]["path"].startswith(prefix)]
+                body, = [m["data"]["text"] for m in rows if m["format"] == "st"]
+                raw = path.read_bytes()
+                self.assertTrue(receipt["sha256"] == hashlib.sha256(raw).hexdigest())
+                self.assertEqual(receipt["body_characters"], len(body))
+                suffix = b"\n\n" + body.encode() + b"\nEND_FUNCTION_BLOCK\n"
+                self.assertTrue(raw.endswith(suffix), "ST body bytes changed")
+                expected, actual = [], []
+                for row in rows:
+                    if row["format"] == "slwd":
+                        fields = dict(part.split("=", 1) for part in row["data"]["raw"].lstrip().split("\t") if part)
+                        expected.append((fields.get("G") or row["data"]["GN"], fields["N"], fields["++D"]))
+                lines = raw[:-len(suffix)].decode().splitlines()
+                self.assertTrue(lines[0] == "FUNCTION_BLOCK " + block["name"])
+                for line in lines[1:]:
+                    if line.startswith("VAR"):
+                        group = line.split()[0]
+                    elif line.startswith("    "):
+                        name, declaration = line.strip().split(" : ", 1)
+                        actual.append((group, name, declaration.split(";", 1)[0].split(" := ", 1)[0]))
+                self.assertTrue(actual == expected, "Variable group, order, name or type changed")
+                self.assertEqual(receipt["variables"], len(expected))
+                self.assertTrue(receipt["groups"] == Counter(row[0] for row in expected))
+        self.assertEqual(refused, protected_blocks)
+
     def check_dat(self, original, copy, objects):
         """Cross-check binary fields against bytes, without loading vendor classes."""
         with ZipFile(original) as archive:
@@ -196,6 +242,9 @@ class PublicProjectTests(unittest.TestCase):
         self.assertTrue(Counter((m["member"], m["size"]) for m in inventory["matches"]) == Counter(files))
         with ZipFile(original) as archive:
             self.check_sources(archive, oem, results["all_code"])
+        self.check_st_exports(original, results["blocks"]["matches"], results["all_code"],
+                              protected_blocks=3 if protected else 0)
+        self.assertEqual(hashlib.sha256(original.read_bytes()).hexdigest(), digest)
         self.check_dat(original, copy, model_objects)
         for key, (_, status, count) in jobs.items():
             result = results[key]

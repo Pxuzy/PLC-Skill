@@ -1,0 +1,232 @@
+"""Exercise single-FB ST delivery through the installed skill's normal entry point."""
+
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+import unittest
+from unittest.mock import patch
+from zipfile import ZipFile
+
+from test_omron_query import SCRIPT, uid
+
+sys.path.insert(0, str(SCRIPT.parent))
+from smc2_query import Query, arguments
+
+
+OEM = "core.oem"
+TABLE = uid(2) + ".xml"
+BODY = uid(3) + ".xml"
+LOGIC = "  // 中文 &lt;\r\nxDone := xStart;\r  "
+
+
+class ExportST(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.project = self.root / "sample.smc2"
+        self.target = self.root / "新文件.st"
+        self.files = {
+            OEM: f"""<root><Entity type="FunctionBlock" id="{uid(1)}" name="FB_示例">
+                <Entity type="Variables" id="{uid(2)}"/>
+                <Entity type="PouBody" id="{uid(3)}"/>
+                </Entity><Entity type="Program" name="FB_示例" id="{uid(4)}"/></root>""",
+            TABLE: ("[SLWD version=1.0]\r\n+GN=VAR_INPUT\tGVT=EdgeInputOutputGroup\r\n"
+                    "++D=BOOL\tN=xStart\tOrd=0\tCom=启动$t信号\r\n"
+                    "++D=BOOL\tN=xDone\tG=VAR_OUTPUT\tAT=%Q0.00\r\n"
+                    "++D=ARRAY[0..2] OF INT\tN=值\tG=VAR_IN_OUT\r\n"
+                    "+GN=VAR\r\n++D=INT\tN=Step\tIV=0\tR=1\r\n"
+                    "++D=STRING[16]\tN=Label\tConst=1\tIV='x;//'\r\n"
+                    "+GN=VAR_EXTERNAL\r\n++D=INT\tN=外部"),
+            BODY: ("<StructuredTextModel><Text>  // 中文 &amp;lt;&#xD;\n"
+                   "xDone := xStart;&#xD;  </Text></StructuredTextModel>"),
+        }
+        self.job = ["get", "FB_示例", "--export-st", str(self.target)]
+
+    def pack(self, path=None):
+        with ZipFile(path or self.project, "w") as archive:
+            for name, content in self.files.items():
+                archive.writestr(name, content)
+
+    def run_cli(self, *args, code=0, stdin=b"", project=None):
+        before = self.project.read_bytes()
+        proc = subprocess.run([sys.executable, "-B", "-S", "-X", "utf8", str(SCRIPT),
+                               str(project or self.project), *args], cwd=self.root,
+                              input=stdin, capture_output=True, timeout=15)
+        self.assertEqual(proc.returncode, code, proc.stderr)
+        self.assertFalse(proc.stderr)
+        self.assertEqual(before, self.project.read_bytes())
+        self.assertLess(len(proc.stdout), 1024)
+        for word in ("xDone", "xStart", "FB_示例", self.root.name, self.target.name, "protected-text"):
+            self.assertNotIn(word.encode(), proc.stdout)
+        return json.loads(proc.stdout)
+
+    def test_reconstructs_one_fb_without_rewriting_body_or_leaking_json(self):
+        self.pack()
+        summary = self.run_cli(*self.job)
+        self.assertEqual(summary["status"], "complete")
+        self.assertTrue(summary["exported"] and summary["verified"])
+        self.assertEqual(summary["variables"], 6)
+        self.assertEqual(summary["groups"], {"VAR_INPUT": 1, "VAR_OUTPUT": 1, "VAR_IN_OUT": 1,
+                                             "VAR": 2, "VAR_EXTERNAL": 1})
+        self.assertEqual(summary["body_characters"], len(LOGIC))
+        raw = self.target.read_bytes()
+        self.assertEqual(summary["sha256"], hashlib.sha256(raw).hexdigest())
+        self.assertEqual(raw, (
+            "FUNCTION_BLOCK FB_示例\n\n"
+            "VAR_INPUT\n    xStart : BOOL; // 启动 信号 [SLWD Ord=0]\nEND_VAR\n\n"
+            "VAR_OUTPUT\n    xDone AT %Q0.00 : BOOL;\nEND_VAR\n\n"
+            "VAR_IN_OUT\n    值 : ARRAY[0..2] OF INT;\nEND_VAR\n\n"
+            "VAR\n    Step : INT := 0; // [SLWD R=1]\nEND_VAR\n\n"
+            "VAR CONSTANT\n    Label : STRING[16] := 'x;//';\nEND_VAR\n\n"
+            "VAR_EXTERNAL\n    外部 : INT;\nEND_VAR\n\n"
+            + LOGIC + "\nEND_FUNCTION_BLOCK\n").encode())
+        self.assertEqual(set(self.root.iterdir()), {self.target, self.project})
+
+    def test_full_request_is_automatic_and_receipt_is_bounded(self):
+        self.files[TABLE] = "[SLWD]\n+GN=VAR\n" + "\n".join(
+            f"++D=BOOL\tN=x{i}" for i in range(158))
+        body = ("x1 := x0;\n" * 4024)[:40231]
+        self.files[BODY] = f"<StructuredTextModel><Text>{body}</Text></StructuredTextModel>"
+        self.pack()
+        summary = self.run_cli(*self.job)
+        self.assertEqual((summary["variables"], summary["body_characters"]), (158, 40231))
+        raw = self.target.read_bytes()
+        self.assertEqual(raw.count(b" : BOOL;"), 158)
+        self.assertTrue(raw.endswith((body + "\nEND_FUNCTION_BLOCK\n").encode()))
+        self.assertNotIn("matches", summary)
+        other = self.root / "second.st"
+        repeated = self.run_cli("get", uid(1), "--type", "FunctionBlock", "--part", "both",
+                                "--export-st", str(other))
+        self.assertEqual(repeated, summary)
+        self.assertEqual(other.read_bytes(), raw)
+
+    def test_multiline_comment_and_stored_attributes_stay_in_comments(self):
+        self.files[TABLE] = ("[SLWD]\n+GN=VAR_INPUT\n++D=BOOL\tN=xStart\tCom=启动\n"
+                             "END_VAR$t说明\tIV=TRUE\tRO=1\tA=2\tNTP=3\n"
+                             "++D=BOOL\tN=xDone\tG=VAR_OUTPUT")
+        self.pack()
+        self.run_cli(*self.job)
+        self.assertIn("    xStart : BOOL := TRUE; // 启动 [SLWD RO=1 A=2 NTP=3]\n"
+                      "    // END_VAR 说明\nEND_VAR", self.target.read_text(encoding="utf-8"))
+
+    def test_incomplete_ambiguous_and_unsupported_inputs_publish_nothing(self):
+        original = dict(self.files)
+        for key, value in (
+            (OEM, original[OEM].replace('type="Program"', 'type="FunctionBlock"')),
+            (OEM, original[OEM].replace("FB_示例", "Missing")),
+            (OEM, original[OEM].replace("</Entity>", f'<Entity type="PouBody" id="{uid(5)}"/></Entity>')),
+            (BODY, None), (TABLE, None), (TABLE, "[SLWD]\n+GN=VAR"),
+            (BODY, "<EncryptedFile>protected-text</EncryptedFile>"),
+            (BODY, '{"CLs":[]}'),
+            (BODY, "<StructuredTextModel><Text>x:=0;</Text><Text>y:=1;</Text></StructuredTextModel>"),
+            (BODY, "<StructuredTextModel><Text>" + "x" * 500001 + "</Text></StructuredTextModel>"),
+            (TABLE, original[TABLE] + "\n+D=BOOL\tN=bad"),
+            (TABLE, original[TABLE] + "\n++D=BOOL\tN=Xdone"),
+            (TABLE, original[TABLE] + "\tUnknown=1"),
+            (TABLE, original[TABLE] + "\tG=Other"),
+            (TABLE, original[TABLE] + "\tIV=1; xDone := FALSE"),
+            (TABLE, original[TABLE] + "\tCom=说明\tIV=1\n 2"),
+            (TABLE, original[TABLE] + "\tAT=MC://_MC_AX[1]"),
+            (TABLE, original[TABLE].replace("D=INT", "D=INT; END_VAR")),
+        ):
+            with self.subTest(member=key, length=len(value or "")):
+                self.files = dict(original)
+                if value is None:
+                    del self.files[key]
+                else:
+                    self.files[key] = value
+                self.pack()
+                out = self.run_cli(*self.job, code=2)
+                self.assertFalse(out["exported"])
+                self.assertEqual(out["status"], "error")
+                self.assertTrue(out["error"])
+                self.assertNotIn("matches", out)
+                self.assertEqual(list(self.root.iterdir()), [self.project])
+
+    def test_filters_paging_other_formats_and_batch_cannot_write_st(self):
+        self.pack()
+        for args in (["--part", "body"], ["--type", "Program"], ["--offset", "1"],
+                     ["--limit", "1"], ["--chars", "10"], ["--export", "other.json"],
+                     ["--field", "Text"], ["--ext", "xml"], ["--all"]):
+            with self.subTest(args=args), self.assertRaises(SystemExit), patch("sys.stderr"):
+                arguments([str(self.project), *self.job, *args])
+        for cmd in (["find", "FB_示例"], ["get", "--all"], ["members"]):
+            with self.subTest(cmd=cmd), self.assertRaises(SystemExit), patch("sys.stderr"):
+                arguments([str(self.project), *cmd, "--export-st", str(self.target)])
+        with self.assertRaises(SystemExit), patch("sys.stderr"):
+            arguments([str(self.project), *self.job[:-1], "wrong.json"])
+        result = self.run_cli("batch", stdin=json.dumps([self.job]).encode(), code=2)
+        self.assertEqual(result["results"][0]["status"], "error")
+        self.assertEqual(list(self.root.iterdir()), [self.project])
+
+    def test_new_local_target_only_and_no_renaming_existing_files(self):
+        self.pack()
+        self.target.write_bytes(b"original")
+        self.assertFalse(self.run_cli(*self.job, code=2)["exported"])
+        self.assertEqual(self.target.read_bytes(), b"original")
+        for name in ("NUL.st", "copy.dat:other.st", "//host/share/out.st"):
+            self.assertFalse(self.run_cli(*self.job[:-1], name, code=2)["exported"])
+        folder = self.root / "unpacked"
+        folder.mkdir()
+        for name, content in self.files.items():
+            (folder / name).write_bytes(content.encode())
+        inside = folder / "copy.st"
+        self.assertFalse(self.run_cli(*self.job[:-1], str(inside), project=folder, code=2)["exported"])
+        self.assertFalse(inside.exists())
+        self.assertEqual(set(self.root.iterdir()), {self.target, self.project, folder})
+        (folder / ".git").mkdir()
+        self.assertFalse(self.run_cli(*self.job[:-1], str(inside), code=2)["exported"])
+        self.assertFalse(inside.exists())
+
+    def test_authorized_copy_preserves_provenance_and_refuses_mismatch(self):
+        copy = self.root / "readable.smc2"
+        self.pack(copy)
+        self.files[BODY] = "<EncryptedFile>protected-text</EncryptedFile>"
+        self.pack()
+        result = self.run_cli(*self.job, "--authorized-copy", str(copy))
+        self.assertEqual(result["source"]["kind"], "authorized_copy")
+        self.assertEqual(result["source"]["content_equivalence"], "unverified")
+        self.assertIn(LOGIC.encode(), self.target.read_bytes())
+        self.files[OEM] = self.files[OEM].replace("FB_示例", "Other")
+        self.pack()
+        second = self.root / "second.st"
+        result = self.run_cli(*self.job[:-1], str(second), "--authorized-copy", str(copy), code=2)
+        self.assertFalse(result["exported"] or second.exists())
+
+    def test_rejects_inconsistent_metadata_and_failed_publication(self):
+        from smc2_export import export_st
+
+        self.pack()
+        args = arguments([str(self.project), *self.job])
+        for section, key, value in (("body", "total_characters", 39339), ("body", "truncated", True),
+                                    ("body", "returned_characters", 1), ("coverage", "result_complete", False),
+                                    ("coverage", "output_limited", True), ("table", "records", 1)):
+            with self.subTest(key=key):
+                result = Query(args).run()
+                item = {"body": result["matches"][-1]["data"], "table": result["evidence"][0],
+                        "coverage": result["coverage"]}[section]
+                item[key] = value
+                self.assertFalse(export_st(args, result)["exported"])
+                self.assertFalse(self.target.exists())
+        with patch("smc2_export.os.link", side_effect=OSError("cannot publish")):
+            self.assertFalse(export_st(args, Query(args).run())["exported"])
+        self.assertEqual(list(self.root.iterdir()), [self.project])
+
+    def test_readback_mismatch_cleans_up_and_never_links(self):
+        from smc2_export import export_st
+
+        self.pack()
+        args = arguments([str(self.project), *self.job])
+        staging = NamedTemporaryFile(dir=self.root, delete=False)
+        with patch("smc2_export.NamedTemporaryFile", return_value=staging), \
+                patch.object(staging, "read", return_value=b"damaged"), \
+                patch("smc2_export.os.link") as publish:
+            result = export_st(args, Query(args).run())
+            self.assertFalse(result["exported"])
+            self.assertIn("回读", result["error"])
+            publish.assert_not_called()
+        self.assertEqual(list(self.root.iterdir()), [self.project])

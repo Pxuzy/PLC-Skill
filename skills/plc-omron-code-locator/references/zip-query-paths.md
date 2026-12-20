@@ -159,9 +159,18 @@ python -B -S -X utf8 scripts/smc2_query.py "demo.smc2" batch
 
 ## 取完整记录与本地导出
 
-- 只要位置和少量上下文时用默认页。用户要完整内容时直接加 `--full`，在同一轮扫描中收集，不逐页重开工程。`--full` 和 `--export` 不与 `--limit`、`--chars` 同用，不会扩大对象范围。`--all` 扩大到当前 OEM，**不会**自动取消预览。
+- 只要位置和少量上下文时用默认页。需要完整查询记录时直接加 `--full`，在同一轮扫描中收集，不逐页重开工程。`--full` 和 `--export` 不与 `--limit`、`--chars` 同用，不会扩大对象范围。`--all` 扩大到当前 OEM，**不会**自动取消预览。
 - `--full` 每个查询的记录预算为 12 MiB，单条内容仍限 500000 字符，单行最多 1024 个命中位置。`evidence` 与 `skipped` 共用 1 MiB，查看 `evidence_truncated`、`skipped_truncated`。`xref` 的两个子结果分别计量。遇到 `output_limited=true`，用 `--offset` 从 `next_offset` 继续；值为 null 时不要原样重试，改按对象或成员拆分。核对各页 `returned` 之和、`total_matches`、截断与读取缺口，不能只看末页。
-- 只在用户要求导出时将 `--full` 换成 `--export 新文件.json`。使用仓库和工程外的本地新文件，禁止覆盖、写入解包工程目录或由 `batch` 子查询写入。控制台返回状态、字节数、SHA-256 和覆盖摘要，未取齐的结果也可能保存成功。文件内保留原始命中、缺口及证据，可能含私有源码、变量和设备信息，不能当成脱敏文件分享或提交。
+- 只在用户要求 JSON 证据时将 `--full` 换成 `--export 新文件.json`。使用仓库和工程外的本地新文件，禁止覆盖、写入解包工程目录或由 `batch` 子查询写入。控制台返回状态、字节数、SHA-256 和覆盖摘要，未取齐的结果也可能保存成功。文件内保留原始命中、缺口及证据，可能含私有源码、变量和设备信息，不能当成脱敏文件分享或提交。
+
+### 导出单个 ST 功能块
+
+`get 目标 --export-st 新文件.st` 自动限定 `--type FunctionBlock --part both --full`。[导出器](../scripts/smc2_export.py)直接使用本次查询的内存记录，不生成中间 JSON、报告或额外源码副本。允许用完整路径、ID、`--oem` 和已核对的 `--authorized-copy`。不接受 `batch`、`--all`、筛选载荷、分页、字符预览或同时写 JSON。上面的资源上限仍然有效。
+
+- **适用范围**：唯一 FB、一个非空 SLWD 表、一个非空 ST 正文节点。按 OEM 对象归属核对成员和记录数，不以行号拼接。遇到混合语言、多正文、缺件、受保护、截断或声明损坏时拒绝导出，不猜测执行顺序。
+- **重建规则**：用 FB 的原名包裹 `FUNCTION_BLOCK … END_FUNCTION_BLOCK`，按原行序用 `group` 开块，仅合并相邻的同组、同常量属性声明。支持 `VAR_INPUT/VAR_OUTPUT/VAR_IN_OUT/VAR/VAR_TEMP/VAR_EXTERNAL`，保留名称、类型、数组、初值、标准百分号地址和注释。按 `Const` 区分 `CONSTANT`，`Ord/R/RO/A/NTP` 原值在行尾标为 `[SLWD …]`，不推断保持或只读语义。未知列、无法转换的地址或组、重名变量不导出。
+- **保真边界**：UTF-8 无 BOM，新增包装和声明用 LF，正文逐字保留 XML 解析后的 `data.text`（包括前后空白和换行），在正文外加分隔换行。不是归档原字节副本，也不证明依赖、平台属性、编译或运行行为等价。
+- **交付**：指定已存在、支持硬链接的本地目录，不能在 Git 仓库或解包工程内。临时文件回读一致后独占发布，不覆盖。文件可能包含私有源码，不上传、不入库。退出码 0 的摘要含 `exported`、`verified`、`variables`、按声明组计数的 `groups`、`body_characters` 和成品 `sha256`；授权副本另含 `source`，不代表正文相同。退出码 2 不交付，按错误或 `code` 核对，例如 `ambiguous`、`encrypted`、`truncated`。不要把普通 JSON 查询的部分结果当成已验证源码。
 
 ## 读结果与续查
 
