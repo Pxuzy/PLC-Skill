@@ -31,7 +31,7 @@ class StandalonePackages(unittest.TestCase):
                 for metadata in ("", "license: MIT\n"):
                     with self.subTest(metadata=metadata):
                         manifest = "---\nname: demo\ndescription: Example\n" + metadata + "---\n\nBody\n"
-                        (skill / "SKILL.md").write_text(manifest, encoding="utf-8")
+                        (skill / "SKILL.md").write_bytes(manifest.encode("utf-8"))
                         with redirect_stdout(io.StringIO()):
                             package_skills.package(skill)
                         with ZipFile(Path(temp) / "demo.zip") as archive:
