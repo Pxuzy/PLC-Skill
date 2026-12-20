@@ -1,6 +1,7 @@
 ---
 name: plc-omron-code-locator
 description: 需要在欧姆龙 Omron Sysmac Studio SMC2 工程或其 ZIP 副本中定位程序、变量交叉引用、梯形图、任务、驱动参数或提取原文时使用。
+license: MIT
 ---
 
 # 欧姆龙 SMC2 工程定位

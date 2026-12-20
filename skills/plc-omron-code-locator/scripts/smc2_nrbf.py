@@ -146,10 +146,8 @@ class _Reader:
         return self.schemas[oid]
 
     def next_tag(self):
-        while True:
+        while self.records < 32_000:
             self.records += 1
-            if self.records > 32_000:
-                raise ValueError("记录数超限")
             tag = self.byte()
             if tag != 12:  # BinaryLibrary
                 return tag
@@ -158,6 +156,8 @@ class _Reader:
                 raise ValueError("库 ID 无效或重复")
             self.libraries.add(lib)
             self.string(2048)
+        self.records += 1
+        raise ValueError("记录数超限")
 
     def value(self, kind, info, depth, remaining=None):
         start = self.pos

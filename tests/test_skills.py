@@ -21,6 +21,68 @@ from validate_handbook import main as validate_handbook
 
 
 class StandalonePackages(unittest.TestCase):
+    def test_accepts_optional_mit_license(self):
+        with TemporaryDirectory() as temp, patch.object(package_skills, "DIST", Path(temp)):
+            skill = Path(temp) / "demo"
+            skill.mkdir()
+            license_text = (ROOT / "skills/plc-omron-code-locator/LICENSE").read_bytes()
+            (skill / "LICENSE").write_bytes(license_text)
+            with patch.object(package_skills, "SKILLS", Path(temp)):
+                for metadata in ("", "license: MIT\n"):
+                    with self.subTest(metadata=metadata):
+                        manifest = "---\nname: demo\ndescription: Example\n" + metadata + "---\n\nBody\n"
+                        (skill / "SKILL.md").write_text(manifest, encoding="utf-8")
+                        with redirect_stdout(io.StringIO()):
+                            package_skills.package(skill)
+                        with ZipFile(Path(temp) / "demo.zip") as archive:
+                            self.assertEqual(archive.read("demo/SKILL.md"), manifest.encode("utf-8"))
+                            self.assertEqual(archive.read("demo/LICENSE"), license_text)
+
+    def test_rejects_invalid_licensed_metadata_and_local_material_before_replacing_zip(self):
+        with TemporaryDirectory() as temp, patch.object(package_skills, "DIST", Path(temp)):
+            skill = Path(temp) / "demo"
+            (skill / "references").mkdir(parents=True)
+            header = "---\nname: demo\ndescription: Example\nlicense: MIT\n---\n"
+            (skill / "SKILL.md").write_text(header, encoding="utf-8")
+            (skill / "LICENSE").write_bytes((ROOT / "skills/plc-omron-code-locator/LICENSE").read_bytes())
+            target = Path(temp) / "demo.zip"
+            target.write_bytes(b"original")
+            invalid_headers = (
+                header.replace("license: MIT", "license: Apache-2.0"),
+                header.replace("license: MIT", "license: mit"),
+                header.replace("license: MIT", 'license: "MIT"'),
+                header.replace("license: MIT", "license:"),
+                header.replace("license: MIT", " license: MIT"),
+                header.replace("license: MIT", "license: MIT\nlicense: MIT"),
+                header.replace("license: MIT", "license: MIT\nmetadata:\n  author: Example"),
+                header.replace("license: MIT", "license: MIT\nauthor: Example"),
+                header.replace("description: Example\nlicense: MIT", "license: MIT\ndescription: Example"),
+                header.replace("name: demo", "name: other"),
+                header.replace("description: Example", "description:"),
+                header[:-4],
+                "---\nname: demo\n",
+            )
+            with patch.object(package_skills, "SKILLS", Path(temp)):
+                cases = [("SKILL.md", value) for value in invalid_headers] + [
+                    ("references/notes.md", "Q:" + "/workspace/sample.smc2"),
+                    ("references/notes.md", "person" + "@example.invalid"),
+                    ("references/notes.md", "api_key" + "=demo_value"),
+                    ("agents/settings.yaml", "enabled: true"),
+                    ("notes.md", "Example"),
+                    ("references/notes.yaml", "Example"),
+                ]
+                for filename, content in cases:
+                    with self.subTest(filename=filename, content=content):
+                        path = skill / filename
+                        path.parent.mkdir(exist_ok=True)
+                        path.write_text(content, encoding="utf-8")
+                        with self.assertRaises(ValueError):
+                            package_skills.package(skill)
+                        self.assertEqual(target.read_bytes(), b"original")
+                        self.assertEqual(list(Path(temp).glob("*.tmp")), [])
+                        path.unlink()
+                        (skill / "SKILL.md").write_text(header, encoding="utf-8")
+
     def test_each_archive_contains_only_its_own_skill(self):
         with TemporaryDirectory() as temp, patch.object(package_skills, "DIST", Path(temp)):
             for name in ("plc-code-explainer", "plc-omron-code-locator"):

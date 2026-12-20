@@ -51,10 +51,11 @@ def package(skill: Path) -> None:
                 data = path.read_bytes()
                 check_member(name, data)
                 if path == skill / "SKILL.md":
-                    header = data.decode("utf-8").splitlines()[:4]
-                    if (len(header) != 4 or header[:2] != ["---", f"name: {skill.name}"]
-                            or not re.fullmatch(r"description: \S.*", header[2]) or header[3] != "---"):
-                        raise ValueError("Use only name and description in SKILL.md")
+                    header = data.decode("utf-8").splitlines()[:5]
+                    if (len(header) < 4 or header[:2] != ["---", f"name: {skill.name}"]
+                            or not re.fullmatch(r"description: \S.*", header[2])
+                            or (header[3] != "---" and header[3:] != ["license: MIT", "---"])):
+                        raise ValueError("Use name and description with optional license: MIT in SKILL.md")
                 # Fixed ZIP metadata keeps the build machine's timestamps and permissions private.
                 entry = ZipInfo(name)
                 entry.create_system = 3
