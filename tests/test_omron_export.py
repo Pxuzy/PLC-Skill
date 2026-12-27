@@ -45,6 +45,8 @@ class ExportST(unittest.TestCase):
                    "xDone := xStart;&#xD;  </Text></StructuredTextModel>"),
         }
         self.job = ["get", "FB_示例", "--export-st", str(self.target)]
+        self.bundle = self.root / "新文件.source.zip"
+        self.auto = [*self.job, "--fallback-raw", str(self.bundle)]
 
     def pack(self, path=None):
         with ZipFile(path or self.project, "w") as archive:
@@ -60,7 +62,8 @@ class ExportST(unittest.TestCase):
         self.assertFalse(proc.stderr)
         self.assertEqual(before, self.project.read_bytes())
         self.assertLess(len(proc.stdout), 1024)
-        for word in ("xDone", "xStart", "FB_示例", self.root.name, self.target.name, "protected-text"):
+        for word in ("xDone", "xStart", "FB_示例", self.root.name, self.target.name, self.bundle.name,
+                     "protected-text", "UnknownVendor"):
             self.assertNotIn(word.encode(), proc.stdout)
         return json.loads(proc.stdout)
 
@@ -134,6 +137,158 @@ class ExportST(unittest.TestCase):
         self.assertNotIn("\nxDone := TRUE;", prefix)
         self.assertIn("    // 继续", prefix)
         self.assertEqual(set(self.root.iterdir()), {self.target, self.project})
+
+    def test_auto_prefers_st_and_does_not_emit_extra_files(self):
+        self.files[TABLE] += "\tEC=<ECS/>"
+        self.pack()
+        result = self.run_cli(*self.auto)
+        self.assertEqual(result["format"], "st")
+        self.assertIn(b'// [SLWD EC] "<ECS/>"', self.target.read_bytes())
+        self.assertFalse(self.bundle.exists())
+
+    def test_fallback_preserves_exact_table_bytes_and_decoded_body(self):
+        table = self.files[TABLE].replace("+GN=VAR_INPUT", "_EN=Local\n+GN=VAR_INPUT")
+        for index, (value, reason) in enumerate((
+                (table + "\tUnknownVendor=附加值\r\n", "unsupported_attribute"),
+                (table.replace("STRING[16]", "STRING(16)"), "unsupported_type"),
+                (table + "\tAT=MC://_MC_AX[1]", "unsupported_address"))):
+            with self.subTest(reason=reason):
+                self.files[TABLE] = value.encode("utf-16" if index == 1 else "utf-8-sig")
+                self.pack()
+                strict = self.run_cli(*self.job, code=2)
+                self.assertEqual(strict["code"], reason)
+                self.assertFalse(self.target.exists() or self.bundle.exists())
+                result = self.run_cli(*self.auto)
+                self.assertEqual((result["format"], result["reason"]), ("source_zip", reason))
+                self.assertTrue(result["verified"] and result["exported"])
+                self.assertEqual(result["sha256"], hashlib.sha256(self.bundle.read_bytes()).hexdigest())
+                self.assertEqual(result["body_characters"], len(LOGIC))
+                self.assertEqual(set(self.root.iterdir()), {self.project, self.bundle})
+                with ZipFile(self.bundle) as archive:
+                    self.assertEqual(sorted(archive.namelist()), ["body.st", "manifest.json", "variables.slwd"])
+                    self.assertEqual(archive.read("variables.slwd"), self.files[TABLE])
+                    self.assertEqual(archive.read("body.st"), LOGIC.encode())
+                    manifest = json.loads(archive.read("manifest.json"))
+                    self.assertEqual(manifest["identity"]["id"], uid(1))
+                    self.assertEqual(manifest["reason"], reason)
+                    self.assertEqual(manifest["oem"], OEM)
+                    body_info = manifest["files"]["body.st"]
+                    self.assertEqual(body_info["member_sha256"], hashlib.sha256(self.files[BODY].encode()).hexdigest())
+                    self.assertIn("/Text[1]", body_info["location"])
+                    self.assertNotIn(self.root.name, json.dumps(manifest))
+                    for name, member in (("variables.slwd", TABLE), ("body.st", BODY)):
+                        info = manifest["files"][name]
+                        self.assertEqual(info["member"], member)
+                        self.assertEqual(info["sha256"], hashlib.sha256(archive.read(name)).hexdigest())
+                self.bundle.unlink()
+
+    def test_fallback_does_not_relax_source_checks_even_after_unknown_attribute(self):
+        self.files[TABLE] = self.files[TABLE].replace("Ord=0", "UnknownVendor=1")
+        original = dict(self.files)
+        for key, value in (
+            (OEM, original[OEM].replace('type="Program"', 'type="FunctionBlock"')),
+            (BODY, None), (TABLE, None),
+            (BODY, "<EncryptedFile>protected-text</EncryptedFile>"),
+            (BODY, "<StructuredTextModel><Text>a;</Text><Text>b;</Text></StructuredTextModel>"),
+            (BODY, "<StructuredTextModel><Text>" + "a" * 500001 + "</Text></StructuredTextModel>"),
+            (TABLE, original[TABLE] + "\n++D=BOOL\tN=Xdone"),
+            (TABLE, original[TABLE] + "\n++D=\tN=Broken"),
+            (TABLE, original[TABLE] + "\tIV=1\n+ 2"),
+            (TABLE, original[TABLE] + "\tIV=1\n 2"),
+            (TABLE, original[TABLE] + "\tIV=1; xDone := TRUE"),
+            (TABLE, original[TABLE] + "\tEC=x\tEC=y"),
+            (TABLE, original[TABLE] + "\tG=Other"),
+            (TABLE, original[TABLE].replace("D=INT", "D=INT; END_VAR")),
+        ):
+            with self.subTest(key=key, size=len(value or "")):
+                self.files = dict(original)
+                if value is None:
+                    del self.files[key]
+                else:
+                    self.files[key] = value
+                self.pack()
+                self.assertFalse(self.run_cli(*self.auto, code=2)["exported"])
+                self.assertEqual(list(self.root.iterdir()), [self.project])
+
+    def test_fallback_uses_only_authorized_copy_bytes_and_provenance(self):
+        copy = self.root / "copy.smc2"
+        self.files[TABLE] += "\tUnknownVendor=copy"
+        table = self.files[TABLE].encode()
+        self.pack(copy)
+        self.files[TABLE] += "not-the-copy"
+        self.files[BODY] = "<EncryptedFile>protected-text</EncryptedFile>"
+        self.pack()
+        result = self.run_cli(*self.auto, "--authorized-copy", str(copy))
+        self.assertEqual(result["source"]["kind"], "authorized_copy")
+        with ZipFile(self.bundle) as archive:
+            self.assertEqual(archive.read("variables.slwd"), table)
+            self.assertEqual(json.loads(archive.read("manifest.json"))["source"], result["source"])
+
+    def test_fallback_forbids_writes_in_batch_or_to_unsafe_destinations(self):
+        self.files[TABLE] += "\tUnknownVendor=1"
+        self.pack()
+        for job in (self.auto[:-1] + ["bad.st"], ["get", "FB_示例", "--fallback-raw", "a.zip"],
+                    self.auto + ["--export", "file.json"]):
+            with self.assertRaises(SystemExit), patch("sys.stderr"):
+                arguments([str(self.project), *job])
+        batch = self.run_cli("batch", stdin=json.dumps([self.auto]).encode(), code=2)
+        self.assertEqual(batch["results"][0]["status"], "error")
+        for path in ("NUL.zip", "//host/share/raw.zip", "out.dat:raw.zip"):
+            self.assertFalse(self.run_cli(*self.auto[:-1], path, code=2)["exported"])
+        for path in (self.target, self.bundle):
+            path.write_bytes(b"original")
+            self.assertFalse(self.run_cli(*self.auto, code=2)["exported"])
+            self.assertEqual(path.read_bytes(), b"original")
+            self.assertEqual(set(self.root.iterdir()), {self.project, path})
+            path.unlink()
+        folder = self.root / "unpacked"
+        folder.mkdir()
+        for name, content in self.files.items():
+            (folder / name).write_bytes(content.encode())
+        inside = folder / self.bundle.name
+        self.assertFalse(self.run_cli(*self.auto[:-1], str(inside), project=folder, code=2)["exported"])
+        (folder / ".git").mkdir()
+        self.assertFalse(self.run_cli(*self.auto[:-1], str(inside), code=2)["exported"])
+        self.assertFalse(inside.exists() or self.target.exists())
+
+    def test_bad_fallback_bytes_counts_or_readback_never_publish(self):
+        from smc2_export import export_st
+
+        self.files[TABLE] += "\tUnknownVendor=1"
+        self.pack()
+        args = arguments([str(self.project), *self.auto])
+        q = Query(args)
+        result = q.run()
+        self.assertNotIn(self.bundle.name, json.dumps(result, ensure_ascii=False))
+        with patch("smc2_export.os.link") as publish:
+            self.assertFalse(export_st(args, result, raw_table=b"bad")["exported"])
+            changed = q.raw_table.replace(b"BOOL", b"WORD", 1)  # Same length, different digest.
+            self.assertFalse(export_st(args, result, raw_table=changed)["exported"])
+            staging = NamedTemporaryFile(dir=self.root, delete=False)
+            with patch("smc2_export.NamedTemporaryFile", return_value=staging), \
+                    patch.object(staging, "read", return_value=b"damaged"):
+                failed = export_st(args, result, raw_table=q.raw_table)
+                self.assertIn("回读", failed["error"])
+            owner = result["matches"][-1]["identity"]
+            with patch.dict(owner, path="/unrelated/PouBody"):
+                self.assertFalse(export_st(args, result, raw_table=q.raw_table)["exported"])
+            result["coverage"]["returned"] += 1
+            self.assertFalse(export_st(args, result, raw_table=q.raw_table)["exported"])
+            publish.assert_not_called()
+        self.assertEqual(list(self.root.iterdir()), [self.project])
+
+    def test_st_publication_error_never_switches_to_zip(self):
+        from smc2_export import export_st
+
+        self.pack()
+        args = arguments([str(self.project), *self.auto])
+        query = Query(args)
+        result = query.run()
+        with patch("smc2_export.os.link", side_effect=OSError("cannot publish")) as publish:
+            self.assertFalse(export_st(args, result, raw_table=query.raw_table)["exported"])
+            publish.assert_called_once()
+            self.assertEqual(publish.call_args.args[1], self.target.resolve())
+        self.assertEqual(list(self.root.iterdir()), [self.project])
 
     def test_incomplete_ambiguous_and_unsupported_inputs_publish_nothing(self):
         original = dict(self.files)

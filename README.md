@@ -22,10 +22,12 @@
 **要完整 FB 源码文件时只需一条命令**。把输出路径换成仓库和工程外、已有本地目录中的新文件：
 
 ```sh
-python -B -S -X utf8 skills/plc-omron-code-locator/scripts/smc2_query.py "sample.smc2" get "ServoControl" --export-st "../exports/ServoControl.st"
+python -B -S -X utf8 skills/plc-omron-code-locator/scripts/smc2_query.py "sample.smc2" get "ServoControl" --export-st "../exports/ServoControl.st" --fallback-raw "../exports/ServoControl.source.zip"
 ```
 
-脚本读取单个功能块，按变量表重建声明、保留原始 ST 正文，校验后只返回精简摘要，不需要模型解析大 JSON。遇到截断、歧义、受保护或不支持的声明时拒绝交付，不覆盖文件。重建结果未经 Sysmac Studio 导入或编译验证。只查询位置或分析局部逻辑时用下面的命令，不写文件。
+脚本校验后只返回短回执，不需要模型解析大 JSON。正常只生成 `.st`（`format=st`）：按变量表重建声明，保留正文，`EC` 作为可逆注释。仅当来源完整但属性、类型或地址无法转换时，改为生成原文包（`format=source_zip`），包含原始变量表、独立正文和校验清单。**只接受 ST 时省略 `--fallback-raw` 和备用路径**。
+
+遇到截断、歧义、受保护、来源损坏或目标已存在时停止，不覆盖文件。重建结果未经 Sysmac Studio 导入或编译验证。导出物包含源码，请勿入库。只查询位置或分析局部逻辑时用下面的命令，不写文件。
 
 ```sh
 python -B -X utf8 skills/plc-omron-code-locator/scripts/smc2_query.py "sample.smc2" find "Main"

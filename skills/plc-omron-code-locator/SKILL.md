@@ -10,15 +10,16 @@ license: MIT
 
 ## 导出单个 ST 功能块（优先）
 
-用户要保存完整 FB 源码文件时，在技能目录直接运行一次。将最后一个参数换成用户允许的、仓库和工程外的本地新文件路径：
+用户要提取并保存单个 FB 的完整源码时，默认在技能目录运行一次下面的命令。两个输出路径都换成用户允许的、仓库和工程外已有本地目录中的新文件名。**用户明确只要 `.st` 时去掉 `--fallback-raw` 及其路径**。
 
 ```sh
-python -B -S -X utf8 scripts/smc2_query.py "sample.smc2" get "ServoControl" --export-st "../exports/ServoControl.st"
+python -B -S -X utf8 scripts/smc2_query.py "sample.smc2" get "ServoControl" --export-st "../exports/ServoControl.st" --fallback-raw "../exports/ServoControl.source.zip"
 ```
 
-- 不先跑 `--full`，不导出中间 JSON，不手拼声明或复制正文。脚本自动取齐、重建声明、保留原始 ST 正文并回读校验。
-- 退出码 0 且 `exported`、`verified` 都为真：直接交付文件，变量数看 `variables`，正文字符数看 `body_characters`。无需重读源码。声明是重建的，未验证 Sysmac 导入或编译。
-- 失败只报告缺口，不用预览补写。重名时用 `find` 消歧后传完整 ID；其他限制见[本地导出](references/zip-query-paths.md#导出单个-st-功能块)。只问局部逻辑或位置时不写文件，按下表查询。
+- 不先跑 `--full`，不导出中间 JSON，不手拼声明或复制正文。只读短回执：退出码 0 且 `exported`、`verified` 都为真才交付。变量数看 `variables`，正文字符数看 `body_characters`。
+- `format=st`：只交付 `.st`。脚本重建声明，将 `EC` 原值保留为可逆注释，保留正文并回读校验。未验证 Sysmac 导入或编译。
+- `format=source_zip`：只交付原文包，说明 `reason`。来源完整但有无法转换的声明，包内是原始变量表、独立正文和校验清单，**不是完整 ST 文件**。
+- 失败只报告缺口，不用预览补写或擅自放宽校验。重名时用 `find` 消歧后传完整 ID。见[本地导出](references/zip-query-paths.md#导出单个-st-功能块)。只问局部逻辑或位置时不写文件。
 
 ## 直接查询
 

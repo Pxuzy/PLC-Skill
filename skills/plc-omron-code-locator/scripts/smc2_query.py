@@ -190,6 +190,8 @@ def arguments(argv=None, *, option_error=None):
     p.add_argument("--export", metavar="NEW.json", help="write a full scoped result to a new local JSON file")
     p.add_argument("--export-st", metavar="NEW.st", default=argparse.SUPPRESS,
                    help="get one FunctionBlock: verify and save reconstructed declarations and original ST")
+    p.add_argument("--fallback-raw", metavar="NEW.source.zip", default=argparse.SUPPRESS,
+                   help="with --export-st: save original SLWD and decoded ST only if conversion is unsupported")
     p.add_argument("--limit", type=int, help="records per page: 1..500 (default 40)")
     p.add_argument("--offset", type=int, default=0, help="zero-based start; resume at coverage.next_offset")
     p.add_argument("--chars", type=int, help="text or structured record characters: 1..500000 (default 3000)")
@@ -211,6 +213,9 @@ def arguments(argv=None, *, option_error=None):
         if (a.authorized_copy.suffix.casefold() not in (".smc2", ".zip") or win.drive.startswith("\\\\")
                 or win.is_reserved() or any(":" in s for s in win.parts if s != win.anchor)):
             p.error("授权副本必须为本地 .smc2 或 .zip 文件")
+    if hasattr(a, "fallback_raw") and (not hasattr(a, "export_st")
+                                       or Path(a.fallback_raw).suffix.casefold() != ".zip"):
+        p.error("--fallback-raw 必须配合 --export-st，指定新的 .zip 文件名")
     if hasattr(a, "export_st"):
         if option_error is not None:
             option_error("批量子查询不能写文件，请单独使用 --export-st")
@@ -311,7 +316,9 @@ class Query:
                     "coverage": self.cov}
         self.out["query"].pop("export", None)
         self.out["query"].pop("export_st", None)
+        self.out["query"].pop("fallback_raw", None)
         self.out["query"].pop("authorized_copy", None)
+        self.raw_table = None
         self.remaining = MAX_FULL_BYTES
         self.detail_bytes = MAX_DETAILS_BYTES
         self.issues = Counter()
@@ -498,6 +505,10 @@ class Query:
             return
         device = PurePosixPath(name).suffix[1:].casefold() in DRIVE_EXT
         fmt, rows, warnings = parse_payload(raw, kind, device=device, field=a.field)
+        if fmt == "slwd" and hasattr(a, "fallback_raw"):
+            # Keep the bytes from this read outside the JSON result. Delivery
+            # requires exactly one table and verifies its digest before use.
+            self.raw_table = raw
         binary = fmt == "nrbf"
         if binary:
             header = rows[0]
@@ -767,7 +778,9 @@ class Query:
                 child = argparse.Namespace(**vars(self.args))
                 del child.authorized_copy
                 child.archive = copy.path
-                result = Query(child).run(project=copy)
+                query = Query(child)
+                result = query.run(project=copy)
+                self.raw_table = query.raw_table
                 result["source"] = proof
         except (OSError, ValueError, RecursionError):
             self.issue("error", "无法确认原工程与授权副本的 OEM 归属，未读取正文。请核实版本或单独查询可读副本",
@@ -870,10 +883,11 @@ if __name__ == "__main__":
         from smc2_batch import run_batch
         result = run_batch(args.archive, sys.stdin.buffer, arguments, Query)
     else:
-        result = Query(args).run()
+        query = Query(args)
+        result = query.run()
         if hasattr(args, "export_st"):
             from smc2_export import export_st
-            result = export_st(args, result)
+            result = export_st(args, result, raw_table=query.raw_table)
         elif args.export is not None and result["status"] != "error":
             result = export_json(args, result)
     sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")

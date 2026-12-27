@@ -165,12 +165,20 @@ python -B -S -X utf8 scripts/smc2_query.py "demo.smc2" batch
 
 ### 导出单个 ST 功能块
 
-`get 目标 --export-st 新文件.st` 自动限定 `--type FunctionBlock --part both --full`。[导出器](../scripts/smc2_export.py)直接使用本次查询的内存记录，不生成中间 JSON、报告或额外源码副本。允许用完整路径、ID、`--oem` 和已核对的 `--authorized-copy`。不接受 `batch`、`--all`、筛选载荷、分页、字符预览或同时写 JSON。上面的资源上限仍然有效。
+保存完整源码时用 `get 目标 --export-st 新文件.st --fallback-raw 新文件.source.zip`。用户明确只要 ST 时只用 `get 目标 --export-st 新文件.st`。两者均自动限定 `--type FunctionBlock --part both --full`。[导出器](../scripts/smc2_export.py)使用本次读取的内容，不生成中间 JSON 或报告。可用完整路径、ID、`--oem` 和已核对的 `--authorized-copy`。不接受 `batch`、`--all`、筛选载荷、分页、局部查询或同时写 JSON。上面的资源上限仍然有效。
 
 - **适用范围**：唯一 FB、一个非空 SLWD 表、一个非空 ST 正文节点。按 OEM 对象归属核对成员和记录数，不以行号拼接。遇到混合语言、多正文、缺件、受保护、截断或声明损坏时拒绝导出，不猜测执行顺序。
-- **重建规则**：用 FB 的原名包裹 `FUNCTION_BLOCK … END_FUNCTION_BLOCK`，按原行序用 `group` 开块，仅合并相邻的同组、同常量属性声明。支持 `VAR_INPUT/VAR_OUTPUT/VAR_IN_OUT/VAR/VAR_TEMP/VAR_EXTERNAL`，保留名称、类型、数组、初值、标准百分号地址和注释。按 `Const` 区分 `CONSTANT`，`Ord/R/RO/A/NTP` 原值在行尾标为 `[SLWD …]`。每个 `EC` 值单独保存为 `// [SLWD EC] ` 后的 JSON 字符串，不推断平台语义。未知列、无法转换的地址或组、重名变量不导出。
+- **重建规则**：用 FB 的原名包裹 `FUNCTION_BLOCK … END_FUNCTION_BLOCK`，按原行序用 `group` 开块，仅合并相邻的同组、同常量属性声明。支持 `VAR_INPUT/VAR_OUTPUT/VAR_IN_OUT/VAR/VAR_TEMP/VAR_EXTERNAL`，保留名称、类型、数组、初值、标准百分号地址和注释。按 `Const` 区分 `CONSTANT`，`Ord/R/RO/A/NTP` 原值在行尾标为 `[SLWD …]`。每个 `EC` 值单独保存为 `// [SLWD EC] ` 后的 JSON 字符串，不推断平台语义。
 - **保真边界**：UTF-8 无 BOM，新增包装和声明用 LF，正文逐字保留 XML 解析后的 `data.text`（包括前后空白和换行），在正文外加分隔换行。不是归档原字节副本，也不证明依赖、平台属性、编译或运行行为等价。
-- **交付**：指定已存在、支持硬链接的本地目录，不能在 Git 仓库或解包工程内。临时文件回读一致后独占发布，不覆盖。文件可能包含私有源码，不上传、不入库。退出码 0 的摘要含 `exported`、`verified`、`variables`、按声明组计数的 `groups`、`body_characters` 和成品 `sha256`；授权副本另含 `source`，不代表正文相同。退出码 2 不交付，按错误或 `code` 核对，例如 `ambiguous`、`encrypted`、`truncated`。不要把普通 JSON 查询的部分结果当成已验证源码。
+- **交付**：两个路径都必须是已存在、支持硬链接的本地目录中的新文件，不能在 Git 仓库或解包工程内。临时文件回读一致后独占发布，只写一个文件，不覆盖。文件可能包含私有源码，不上传、不入库。退出码 0 且 `exported`、`verified` 均为真时，读取 `format`、`variables`、`body_characters` 和成品 `sha256`。授权副本另含 `source`，不代表正文相同。
+
+| 结果 | 处理 |
+|---|---|
+| `format=st` | 交付重建的 ST，分组计数看 `groups`。即使指定了备用路径也不创建 ZIP。 |
+| `format=source_zip` | 仅当来源完整、启用 `--fallback-raw` 且声明转换受限时交付原文包。`reason` 为 `unsupported_attribute`、`unsupported_type` 或 `unsupported_address`。严格模式下同一原因以错误 `code` 返回，不写文件。 |
+| 退出码 2 | 不交付，按错误或 `code` 核对。歧义、加密、截断、声明重名、分组不明、来源校验或发布失败均不能改用备用路径绕过。 |
+
+原文包不是可编译的 FB。`variables.slwd` 是校验过大小和 SHA-256 的原始成员字节，包含原有表头、分组、编码和行尾；`body.st` 是解码后正文的 UTF-8 字节，不加包装或换行；`manifest.json` 记录工程内 OEM、对象身份、原因、成员位置及校验值。`files` 里的 `sha256` 对应包内文件，正文的 `member_sha256` 对应源 XML。
 
 ## 读结果与续查
 
