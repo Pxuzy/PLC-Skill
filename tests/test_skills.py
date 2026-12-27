@@ -154,6 +154,44 @@ class SourceUnits(unittest.TestCase):
         units = make_manifest(self.source, "auto")["units"]
         self.assertEqual([(u["id"], u["start"]) for u in units], [("A", 1), ("B", 4)])
 
+    def test_auto_accepts_one_visible_st_declaration(self):
+        for header in ("FUNCTION_BLOCK 轴控制", "PROGRAM 轴控制", "FUNCTION 轴控制 : BOOL"):
+            self.source.write_text(f"{header}\n(*\nPROGRAM 假头\n*)\n轴控制 := TRUE;\n", encoding="utf-8")
+            for mode in ("auto", "pou"):
+                units = make_manifest(self.source, mode)["units"]
+                self.assertEqual([(u["id"], u["start"], u["end"]) for u in units], [("轴控制", 1, 5)])
+        self.source.write_text("(*\nPROGRAM 假头\n*)\n", encoding="utf-8")
+        with self.assertRaises(ManifestError):
+            make_manifest(self.source, "auto")
+        self.source.write_text("[主单元]\nPROGRAM 别名\nEND_PROGRAM", encoding="utf-8")
+        self.assertEqual(make_manifest(self.source, "auto")["units"][0]["id"], "主单元")
+
+    def test_survey_keeps_initializers_and_named_arguments_out_of_writes(self):
+        self.source.write_text(
+            "FUNCTION_BLOCK 轴控制\nVAR CONSTANT 步号 : INT := 0; END_VAR VAR_OUTPUT\n"
+            "状态 AT %Q0.1 : BOOL := FALSE; 表 : ARRAY[0..1] OF INT := [1,2];\n"
+            "a, b : INT := 1; 配置 : Config := (IN := 2); END_VAR 步号 := 1;\n"
+            "(* VAR x : BOOL := TRUE; *) IF ok THEN 状态 := TRUE; x := 'a := 2; ('; END_IF;\n"
+            "定时器(\n IN := F(A := ok), (* ) *)\n Q => Done); SET(Y1, TRUE); RSET(Y2); OUT(Y3);\n"
+            "END_FUNCTION_BLOCK\n", encoding="utf-8")
+        data = scan(self.source, "auto", 5)
+        self.assertEqual([(s["target"], s["line"]) for s in data["initializers"]],
+                         [("步号", 2), ("状态", 3), ("表", 3), ("a", 4), ("b", 4), ("配置", 4)])
+        self.assertEqual([(s["formal"], s["operator"], s["line"]) for s in data["arguments"]],
+                         [("IN", ":=", 7), ("A", ":=", 7), ("Q", "=>", 8)])
+        self.assertEqual([(s["target"], s["line"]) for s in data["write_sites"]],
+                         [("步号", 4), ("状态", 5), ("x", 5), ("Y1", 8), ("Y2", 8), ("Y3", 8)])
+        self.assertEqual(data["addresses"]["%Q"], ["%Q0.1"])
+        self.assertEqual(data["calls"]["定时器"], 1)
+
+    def test_survey_cross_unit_writes_only_count_runtime_sites(self):
+        self.source.write_text(
+            "// NETWORK 1\nVAR X : INT := 5; END_VAR fb(X := 1); a := 1;\n"
+            "// NETWORK 2\nX := 2; a := 2; (* unclosed", encoding="utf-8")
+        data = scan(self.source, "auto", 5)
+        self.assertEqual(data["cross_unit_writes"], {"A": ["POU.N1", "POU.N2"]})
+        self.assertTrue(data["lexical_errors"])
+
     def test_duplicate_names_remain_ambiguous(self):
         self.source.write_text("PROGRAM X\nEND_PROGRAM\n" * 2, encoding="utf-8")
         with self.assertRaisesRegex(ManifestError, "单元 id 重复"):

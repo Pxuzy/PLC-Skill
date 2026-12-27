@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_right
 import json
 import re
 import sys
@@ -20,6 +21,7 @@ from pathlib import Path
 
 from make_manifest import PATTERNS, ManifestError, build_units, pick_pattern, read_source
 from check_plc_comments import lex_lines
+from check_st_logic import VAR_OPENERS, line_starts
 
 ADDRESS = re.compile(
     r"(?<![\w.])("
@@ -29,10 +31,16 @@ ADDRESS = re.compile(
     r")(?![\w.])",
     re.IGNORECASE,
 )
-ASSIGN = re.compile(r"(?<![\w.])([%A-Za-z_][\w.%\[\]]*)\s*:=\s*\S")
-OUT_CALL = re.compile(r"\b(?:SET|RSET|OUT)\s*\(\s*([^,()]+?)\s*[,)]", re.IGNORECASE)
-CALL = re.compile(r"\b([A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*)\s*\(")
-EXPRESSION_TOKEN = re.compile(r'[A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*|\d+(?:\.\d+)?|:=|=>|[^\s]')
+NAME = r"[^\W\d]\w*"
+QUALIFIED = rf"{NAME}(?:\s*\.\s*{NAME})*"
+CALL = re.compile(rf"\b({QUALIFIED})\s*\(")
+EXPRESSION_TOKEN = re.compile(rf"{QUALIFIED}|\d+(?:\.\d+)?|:=|=>|[^\s]")
+SITE_TOKEN = re.compile(
+    r"\b(?:" + "|".join(sorted(VAR_OPENERS)) + r"|END_VAR)\b|[();]"
+    r"|(?<![\w.])(?P<target>(?:%|[^\W\d])[\w.%\[\]]*)\s*(?P<op>:=|=>)(?=\s*\S)"
+    r"|\b(?:SET|RSET|OUT)\s*(?=\(\s*(?P<out>[^,()]+?)\s*[,)])", re.IGNORECASE)
+DECL_NAMES = re.compile(rf"\s*(?:(?:CONSTANT|RETAIN|NON_RETAIN)\s+)*"
+                        rf"(?P<names>{NAME}(?:\s*,\s*{NAME})*)\s*(?:AT\b[^:;]*)?:(?!=)", re.I)
 TIMER = re.compile(r"\b((?:TON|TOF|TP|TIMX?|CTU|CTD|CTUD|CNT|TM)[A-Za-z0-9_]*)\s*\(", re.IGNORECASE)
 KEYWORDS = {
     "if", "then", "else", "elsif", "end_if", "case", "of", "end_case", "for", "to", "by",
@@ -51,7 +59,7 @@ def call_candidates(line: str):
     needs_operand = True
     for token in EXPRESSION_TOKEN.finditer(line):
         value = re.sub(r'\s+', '', token.group())
-        if re.fullmatch(r'[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*', value):
+        if re.fullmatch(QUALIFIED, value):
             if value.lower() in KEYWORDS:
                 needs_operand = value.lower() not in {'true', 'false'}
             elif needs_operand:
@@ -64,6 +72,47 @@ def call_candidates(line: str):
             needs_operand = False
         else:
             needs_operand = True
+
+
+def assignment_sites(body: list[str], unit: dict):
+    """Walk masked source in order; retain declaration/call state across lines."""
+    source = "\n".join(body)
+    starts = line_starts(source)
+    declaration = None
+    depth = 0
+
+    def site(pos):
+        return {"unit": unit["id"], "line": unit["start"] + bisect_right(starts, pos) - 1}
+
+    for token in SITE_TOKEN.finditer(source):
+        word = token[0].upper()
+        if word in VAR_OPENERS:
+            declaration = token.end()
+        elif word == "END_VAR":
+            declaration = None
+        elif word == ";":
+            depth = 0
+            if declaration is not None:
+                declaration = token.end()
+        elif declaration is not None:
+            # Only the first := initializes the declaration. Members of an
+            # aggregate initializer are neither writes nor call arguments.
+            if token["op"] == ":=" and (decl := DECL_NAMES.match(source, declaration)):
+                for name in re.finditer(NAME, decl["names"]):
+                    yield "initializers", dict(site(decl.start("names") + name.start()), target=name[0])
+                declaration = token.end()
+        elif word == "(":
+            depth += 1
+        elif word == ")":
+            depth = max(0, depth - 1)
+        elif token["out"] is not None:
+            target = token["out"].strip()
+            if target and ":=" not in target and "=>" not in target:
+                yield "write_sites", dict(site(token.start()), target=target)
+        elif depth:
+            yield "arguments", dict(site(token.start()), formal=token["target"], operator=token["op"])
+        elif token["op"] == ":=":
+            yield "write_sites", dict(site(token.start()), target=token["target"])
 
 
 def scan(path: Path, pattern: str, max_addresses: int) -> dict:
@@ -80,27 +129,21 @@ def scan(path: Path, pattern: str, max_addresses: int) -> dict:
 
     addresses: dict[str, set[str]] = defaultdict(set)
     writes: dict[str, set[str]] = defaultdict(set)
-    write_sites: list[dict] = []
+    sites = {"write_sites": [], "initializers": [], "arguments": []}
     timers: list[dict] = []
     calls: Counter[str] = Counter()
 
     for unit in units:
         body = unit_lines(masked_lines, unit)
+        for kind, site in assignment_sites(body, unit):
+            sites[kind].append(site)
+            if kind == "write_sites":
+                writes[site["target"].upper()].add(unit["id"])
         for offset, line in enumerate(body):
             for match in ADDRESS.finditer(line):
                 token = match.group(1)
                 prefix = re.match(r"[%A-Za-z]+", token).group(0).upper()
                 addresses[prefix].add(token.upper())
-
-            targets = [assign.group(1) for assign in ASSIGN.finditer(line)]
-            for call in OUT_CALL.finditer(line):
-                targets.append(call.group(1).strip())
-            for target in targets:
-                key = target.upper()
-                writes[key].add(unit["id"])
-                write_sites.append(
-                    {"target": target, "unit": unit["id"], "line": unit["start"] + offset}
-                )
 
             for call in call_candidates(line):
                 name = call.group(1)
@@ -127,7 +170,7 @@ def scan(path: Path, pattern: str, max_addresses: int) -> dict:
         "syntax_limits": ["仅识别文本中的直接 := 与 SET/RSET/OUT 调用；支持基本同行 IF 和多语句",
                           "不解析完整 IEC 语法、作用域、别名、任务调度与实际执行条件",
                           "间接寻址、指针、动态下标、图形网络和外部/HMI 写入可能漏计",
-                          "声明初始化可能算作写入候选，须与周期执行写入区分",
+                          "VAR 块初值、括号内命名关联单列；不推断形参绑定、输出实参写入或跨单元未闭合语法",
                           "定时器只按调用名称前缀列候选；任意实例名须回查声明类型，未列出不代表不存在"],
         "lexical_errors": lexical_errors,
         "source": path.name,
@@ -140,7 +183,7 @@ def scan(path: Path, pattern: str, max_addresses: int) -> dict:
         "address_counts": {k: len(v) for k, v in addresses.items()},
         "writes": {k: len(v) for k, v in writes.items()},
         "cross_unit_writes": cross_unit,
-        "write_sites": write_sites,
+        **sites,
         "timers": timers,
         "timer_units": dict(Counter(t["unit"] for t in timers)),
         "calls": dict(calls.most_common(20)),
@@ -170,6 +213,9 @@ def render(data: dict, max_addresses: int) -> str:
         out.append(f"| {prefix} | {count} | {sample} |")
     out.append("")
     out.append("> 地址只按字面提取；具体含义必须来自符号表或变量注释，未见符号表时标 `推断`。")
+    out.append("")
+    out.append(f"运行期写入候选 {len(data['write_sites'])} 处；另列声明初值 {len(data['initializers'])} 个、"
+               f"命名参数关联 {len(data['arguments'])} 处，后两者不计入跨单元写入。")
     out.append("")
     out.append("## 跨单元重复写入（扫描顺序风险候选）")
     out.append("")

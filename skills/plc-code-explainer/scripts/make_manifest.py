@@ -9,7 +9,7 @@
 识别规则（--pattern auto 时）：
     network  ^\\s*(?://\\s*)?NETWORK\\s*(\\d+)             欧姆龙 ST 导出
     section  ^\\s*(?://\\s*)?SECTION\\s*[:：]?\\s*(.*)$    结构化文本分段
-    pou      ^\\[(?P<name>[A-Za-z_][\\w .-]*)\\]\\s*$       程序单元头
+    pou      ^\\[(?P<name>[^\\W\\d][\\w .-]*)\\]\\s*$       程序单元头
 
 无 [POU] 工程头时，pou 也可按 PROGRAM、FUNCTION_BLOCK 或 FUNCTION 声明切分。
 auto 优先选命中数最多的导出标记；只有单个 NETWORK 标记时也接受，但若同时
@@ -37,9 +37,9 @@ else:
 PATTERNS = {
     "network": re.compile(r"^\s*(?://\s*)?NETWORK\s*(\d+)\b", re.IGNORECASE),
     "section": re.compile(r"^\s*(?://\s*)?SECTION\s*[:：]?\s*(.*)$", re.IGNORECASE),
-    "pou": re.compile(r"^\[([A-Za-z_][\w .-]*)\]\s*$"),
+    "pou": re.compile(r"^\[([^\W\d][\w .-]*)\]\s*$"),
 }
-POU_DECL = re.compile(r"^\s*(?:PROGRAM|FUNCTION_BLOCK|FUNCTION)\s+([A-Za-z_][\w]*)\b", re.IGNORECASE)
+POU_DECL = re.compile(r"^\s*(?:PROGRAM|FUNCTION_BLOCK|FUNCTION)\s+([^\W\d]\w*)\b", re.IGNORECASE)
 MAX_PREVIEW = 40
 
 
@@ -87,10 +87,10 @@ def pick_pattern(lines: list[str], requested: str, min_hits: int = 2) -> str:
         return max(strong, key=lambda name: strong[name])
     if counts["network"] == 1:
         return "network"
-    if not counts["pou"] and pous:
-        counts["pou"] = len(st_declarations(lines))
-        if counts["pou"] >= min_hits:
-            return "pou"
+    # A single ST export is a complete unit. An explicit [POU] still wins
+    # over the declaration inside it; don't relax thresholds for loose markers.
+    if st_declarations(lines):
+        return "pou"
     raise ManifestError(
         "未识别到程序单元：network/section/pou 的命中数分别为 "
         + "、".join(f"{k}={v}" for k, v in counts.items())

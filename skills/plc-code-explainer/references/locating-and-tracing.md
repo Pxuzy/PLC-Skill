@@ -27,8 +27,8 @@
 
 `survey_program.py` 产出的是**候选统计**，不是已确认事实。使用它时的四条硬约束：
 
-- **按可见单元切分**：优先使用 NETWORK、SECTION 和 `[POU]` 导出头。纯 ST 文件可用 `--pattern pou` 按 `PROGRAM`、`FUNCTION_BLOCK`、`FUNCTION` 声明切分。无任何标记的局部片段直接按可见范围讲解，保留原行号，不改源文件。
-- **`write_sites` 含形参**：FB/定时器调用里的 `IN:=`、`PT:=` 会作为写入目标出现。回读该行确认左侧是实参形参还是真实变量，形参不得计为外部变量写入。
+- **按可见单元切分**：优先使用 NETWORK、SECTION 和 `[POU]` 导出头。纯 ST 的 `auto` 可识别单个或多个 `PROGRAM`、`FUNCTION_BLOCK`、`FUNCTION`（含中文名称），也可指定 `--pattern pou`。无标记的片段直接按可见范围讲解，保留原行号，不改源文件。
+- **写入与初值、传参分开**：`write_sites` 只列运行期写入候选；`initializers` 列 VAR 块声明初值，`arguments` 列括号内 `IN :=`、`Q =>` 等命名关联，后两类不计入跨单元写入。回读调用和声明确认方向、实参及副作用，不把形参当作外部写入点。
 - **行号是导出/副本行号**：`write_sites` 的 `line` 指被扫描文件的行号。从 Markdown 材料里截取片段时，必须把 `导出行号 + 截取起点偏移` 换回材料行号再引用。
 - **读不全要声明**：`lexical_errors`、`syntax_limits`、间接寻址、图形网络、外部/HMI 写入都在统计之外。有限范围没找到只写“本次范围内未发现”，不写“不存在”。
 
