@@ -31,14 +31,16 @@ python -B -S -X utf8 scripts/smc2_query.py "sample.smc2" get "ServoControl" --ex
 python -B -S -X utf8 scripts/smc2_query.py "sample.smc2" get "Main" --type Program --part body
 ```
 
-将工程路径换成实际输入。只问位置或几处证据时保留默认小页；需要完整查询记录时直接加 `--full`，不必先翻页或猜字符数。需要 JSON 证据文件时，经用户允许用 `--export 新文件.json` 代替 `--full`，保存在工程和仓库外的本地目录，只读摘要和必要片段。
+将工程路径换成实际输入。只问位置或几处证据时优先用局部查询。需要完整查询记录时去掉 `--compact`、`--lines`、`--context`，直接加 `--full`。需要 JSON 证据文件时，经用户允许用 `--export 新文件.json` 代替 `--full`，保存在工程和仓库外的本地目录，只读摘要和必要片段。
 
 | 需要的结果 | 查询参数 |
 |---|---|
+| 已知行号的 ST 片段 | `get ServoControl --lines 320:380`，每个正文节点独立编号，从 1 起，含首尾，最多 500 行 |
+| 命中附近的逻辑 | `text MC_Home --scope ServoControl --compact --context 8`，查看本页 `contexts`，不拼接不同来源 |
 | 正文、声明或两者 | `get Main --type Program --part body`，完整声明表用 `variables`，两者用 `both` |
 | 整个 OEM 的代码和声明 | `get --all --part both --full`，不含设备配置和未映射文件 |
-| 精确声明名 | `var uint1 --scope Main --scope-type Program --name-only`，只匹配名称 `N` |
-| 一个变量的声明和使用位置 | `xref uint1 --scope Main --scope-type Program --full`，分别核对 `declarations` 和 `references`。按拼写关联，不能证明同名变量绑定 |
+| 精确声明名 | `var uint1 --scope Main --scope-type Program --name-only --compact`，只匹配名称 `N`，声明组用 `group` |
+| 一个变量的声明和使用位置 | `xref uint1 --scope Main --scope-type Program --compact`，分别核对 `declarations` 和 `references`。按拼写关联，不能证明同名变量绑定 |
 | 地址、注释、声明片段 | `var "%I0.00" --scope Main`，核对 `matched_fields`、地址 `AT` 与注释 `Com` |
 | 变量使用位置 | `text uint1 uint2 --scope Main --scope-type Program --whole-word`，逐个核对 `data.occurrences` |
 | 代码片段、注释、名称片段 | `text "片段" --scope Main`，查声明表用 `var` |
@@ -60,8 +62,9 @@ python -B -S -X utf8 scripts/smc2_query.py "sample.smc2" get "Main" --type Progr
 
 ## 何时继续
 
-读 JSON 的 `status`、`matches`、`evidence` 和 `coverage`，退出码 2 也可能有可用结果。`xref` 的两个子结果分别检查。
+读 JSON 的 `status`、`matches` 和 `coverage`，退出码 2 也可能有可用结果。`xref` 的两个子结果分别检查。
 
+- `--compact` 默认每侧 5 条，用 `matches[].source` 从本页 `sources` 取来源（从 0 起），省略 `evidence` 和声明原行。`returned_roles` 只统计本页。需查原始字段或成员摘要时去掉 `--compact`。
 - `var/text` 按 `coverage.term_summary` 逐词作答。只有 `search_complete=true` 且该词计数为零，才能说在请求范围内未找到。覆盖不全时保留已有命中，说明 `skipped` 中的缺口。`scope_not_found` 表示范围未找到，先用 `find` 核实对象。
 - 遇到 `ambiguous`，对照 `identity.type/path/id`。对象重名用完整路径或 ID，多 OEM 用 `--oem`。同 ID 多成员看 `coverage.skipped[].candidates`，省略项用 `--full` 补查，不自行选第一项。`malformed_declaration` 表示声明损坏或存疑，按成员和行号报缺口，不补写声明。
 - `search_complete` 表示已搜完目标来源，`result_complete` 表示本次请求范围的结果是否取齐，不表示逻辑已经验证。即使使用 `--full` 也要检查缺口。需要其余记录时按 `coverage.next_offset` 续传 `--offset`，值为 null 就停止翻页；若 `output_limited` 仍为真，改按程序体或成员缩小范围。`total_matches` 保留全部归属，载荷去重数看 `unique_source_records`。

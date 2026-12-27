@@ -157,6 +157,18 @@ python -B -S -X utf8 scripts/smc2_query.py "demo.smc2" batch
 - 同一成员的多个异常逐项计入 `issues`，不能按异常数推算文件数。`skipped_truncated=true` 表示缺口列表、候选名单或原因被截短；单条原因超过 500 字符时标 `reason_truncated=true`。优先用 `--full` 取明细，仍有限制时按对象拆查或根据成员和位置复核，不把预览当完整清单。
 - 所有目标都确认为空才返回 `empty`。空内容与正常内容混合且已查完时，有命中为 `complete`，零命中为 `not_found`。空变量表无法证明正文为空，空 ST 也无法证明变量表为空。加密、库引用和无法确认的内容需单独说明。
 
+## 局部查询
+
+只看少量证据时选用下表，不与 `--full`、`--export` 或 `--export-st` 同用。仍需检查各页的 `coverage`、`skipped` 和截断标记。局部结果完整不代表整个程序已返回。
+
+| 示例 | 返回范围 |
+|---|---|
+| `xref xReady --scope Main --compact` | `var/text/xref` 省略成员摘要和重复来源，保留缺口。用 `matches[i].source` 作为本页 `sources` 的零基下标，查 `identity/member/format`。声明只显示常用字段，分组用 `group`；命中省略字段时去掉 `--compact` 核对原文。 |
+| `get ServoControl --lines 320:380` | 单目标 ST 正文，含首尾，从 1 开始，最多 500 行。每个节点独立给出 `start_line/end_line/total_lines`，保留区间内部换行，不含末行行尾。越界报 `line_range_clipped` 或 `line_range_missing`。 |
+| `text MC_Home --scope ServoControl --compact --context 8` | `text/xref` 本页命中前后各 0 至 50 行，仅合并同一成员、节点和字段的相交窗口。`contexts[].match_indices` 为本页 `matches` 的零基下标，`hit_lines` 为原文行号。`xref` 的窗口在 `references` 内。 |
+
+`--compact` 或 `--context` 默认每页 5 条，`xref` 两侧分别分页，`returned_roles` 只统计返回的命中位置。单条和单个窗口均受 `--chars` 限制；所有窗口共用 500000 字符预算。`contexts_truncated` 时缩短窗口、减小页长或调整 `--chars`，不要把窗口预览当作完整证据。
+
 ## 取完整记录与本地导出
 
 - 只要位置和少量上下文时用默认页。需要完整查询记录时直接加 `--full`，在同一轮扫描中收集，不逐页重开工程。`--full` 和 `--export` 不与 `--limit`、`--chars` 同用，不会扩大对象范围。`--all` 扩大到当前 OEM，**不会**自动取消预览。

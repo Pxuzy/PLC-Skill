@@ -11,14 +11,59 @@ _OPEN = re.compile(r"""//|\(\*|['"]""")
 _BLOCK = re.compile(r"\(\*|\*\)")
 
 
-def _lines(value):
-    # Match splitlines() without creating a list for the entire payload.
+def _line_bounds(value):
+    """Match splitlines() without creating a list for the entire payload."""
     start = 0
     for br in _BREAK.finditer(value):
-        yield value[start:br.start()]
+        yield start, br.start()
         start = br.end()
     if start < len(value):
-        yield value[start:]
+        yield start, len(value)
+
+
+def _lines(value):
+    for start, stop in _line_bounds(value):
+        yield value[start:stop]
+
+
+def line_range(value, first, last):
+    """One ST node, including original interior separators but no trailing one."""
+    start = stop = None
+    total = 0
+    for total, (left, right) in enumerate(_line_bounds(value), 1):
+        if total == first:
+            start = left
+        if first <= total <= last:
+            stop = right
+    return total, None if start is None else value[start:stop]
+
+
+def context_windows(value, hits, radius, chars, budget):
+    """Merge page hits from one field only. Slice each window once, within budget."""
+    windows = []
+    for index, line in hits:
+        first = max(1, line - radius)
+        if not windows or first > windows[-1]["end_line"]:
+            windows.append({"start_line": first, "match_indices": [], "hit_lines": []})
+        window = windows[-1]
+        window["end_line"] = line + radius
+        window["match_indices"].append(index)
+        window["hit_lines"].append(line)
+
+    spans = enumerate(_line_bounds(value), 1)
+    for window in windows:
+        for number, (left, right) in spans:
+            if number == window["start_line"]:
+                start = left
+            if number == window["end_line"]:
+                break
+        # The hit itself exists; the requested trailing context can run past EOF.
+        total = right - start
+        count = min(total, chars, budget)
+        budget -= count
+        window.update(end_line=number, text=value[start:start + count], truncated=count < total,
+                      total_characters=total, returned_characters=count)
+    return windows, budget
 
 
 def _regions(line, depth):

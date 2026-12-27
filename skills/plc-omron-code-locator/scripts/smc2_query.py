@@ -114,7 +114,7 @@ def error_reason(exc):
 
 
 def search_rows(fmt, rows, terms, word_patterns=None, name_only=False, xref=False):
-    """Yield a record and the distinct folded terms found in that source row."""
+    """Yield a record, its folded terms and a transient text origin for context."""
     if fmt == "slwd":
         for row in rows:
             keys, by_term = [], defaultdict(list)
@@ -137,7 +137,7 @@ def search_rows(fmt, rows, terms, word_patterns=None, name_only=False, xref=Fals
                 match = dict(row, matched_fields=keys)
                 if len(terms) > 1:
                     match["matched_fields_by_term"] = by_term
-                yield match, by_term
+                yield match, by_term, None
         return
 
     from smc2_hits import MAX_OCCURRENCES, search_text
@@ -159,7 +159,7 @@ def search_rows(fmt, rows, terms, word_patterns=None, name_only=False, xref=Fals
                     context = ladder_context(row["data"], path)
                     if context:
                         match["context"] = context
-                yield match, hits
+                yield match, hits, (row["location"], path, value, line_no)
 
 
 def arguments(argv=None, *, option_error=None):
@@ -187,6 +187,12 @@ def arguments(argv=None, *, option_error=None):
     p.add_argument("--authorized-copy", type=Path, default=argparse.SUPPRESS, metavar="COPY.smc2",
                    help="query a readable Sysmac export only after matching both OEM trees")
     p.add_argument("--full", action="store_true", help="collect all matching records in one bounded pass")
+    p.add_argument("--compact", action="store_true", default=argparse.SUPPRESS,
+                   help="var/text/xref: show a short evidence page (default 5 matches per side)")
+    p.add_argument("--lines", default=argparse.SUPPRESS, metavar="START:END",
+                   help="get: inclusive ST lines per body node, 1-based, up to 500 lines")
+    p.add_argument("--context", default=argparse.SUPPRESS, type=int, metavar="N",
+                   help="text/xref: show 0..50 lines around current-page hits, merged per field")
     p.add_argument("--export", metavar="NEW.json", help="write a full scoped result to a new local JSON file")
     p.add_argument("--export-st", metavar="NEW.st", default=argparse.SUPPRESS,
                    help="get one FunctionBlock: verify and save reconstructed declarations and original ST")
@@ -203,6 +209,23 @@ def arguments(argv=None, *, option_error=None):
                     (arg != "--ask-zip-password" or i + 1 < len(argv) and not argv[i + 1].startswith("--")))):
             p.error("不接收明文密码；--ask-zip-password 是无参数的本机交互开关")
     a = p.parse_args(argv)
+    if hasattr(a, "compact") or hasattr(a, "context") or hasattr(a, "lines"):
+        if a.full or a.export is not None or hasattr(a, "export_st"):
+            p.error("局部查询 --compact / --lines / --context 不能与 --full 或文件导出混用")
+        if hasattr(a, "compact") and a.command not in ("var", "text", "xref"):
+            p.error("--compact 仅适用于 var / text / xref")
+        if hasattr(a, "context") and (a.command not in ("text", "xref") or not 0 <= a.context <= 50):
+            p.error("--context 仅适用于 text / xref，范围 0..50")
+        if hasattr(a, "lines"):
+            if (a.command != "get" or a.all or a.part not in (None, "body") or a.ext or a.field is not None
+                    or not re.fullmatch(r"[0-9]{1,9}:[0-9]{1,9}", a.lines)):
+                p.error("--lines 起:止 仅用于 get 单目标 ST 正文，不接受字段或扩展名筛选")
+            first, last = map(int, a.lines.split(":"))
+            if not 1 <= first <= last < first + 500:
+                p.error("--lines 从 1 起，含首尾，单次最多 500 行")
+            a.part = "body"
+        elif a.limit is None:
+            a.limit = 5
     if option_error and (hasattr(a, "authorized_copy") or hasattr(a, "ask_zip_password")):
         option_error("批量子查询不接受交互授权或外部副本，请单独查询")
     if hasattr(a, "authorized_copy") and (a.command not in ("get", "var", "text", "xref", "ladder", "draw")
@@ -323,6 +346,9 @@ class Query:
         self.detail_bytes = MAX_DETAILS_BYTES
         self.issues = Counter()
         self.truncated_records = 0
+        self.context_budget = MAX_CHARS
+        if a.command == "text" and hasattr(a, "context"):
+            self.out["contexts"] = []
 
     def detail(self, items, entry):
         if self.args.full:
@@ -391,6 +417,10 @@ class Query:
 
     def limit_data(self, record, serialized=None):
         data = record["data"]
+        if getattr(self.args, "compact", False) and record["format"] == "slwd":
+            # Do not spend the character budget on a second copy of the raw line.
+            data = {k: data[k] for k in ("N", "D", "group", "AT", "IV", "Const", "comment",
+                                        "matched_fields", "matched_fields_by_term") if k in data}
         plain = record["format"] == "st" or self.args.command == "text"
         value = data["text"] if plain else serialized or json.dumps(data, ensure_ascii=False)
         total, limit = len(value), self.args.chars
@@ -570,16 +600,33 @@ class Query:
         if self.role:
             rows = search_rows(fmt, rows, self.terms, self.word_patterns, a.name_only,
                                getattr(a, "xref", False))
+        elif hasattr(a, "lines"):
+            if fmt != "st":
+                self.issue("unsupported", "--lines 只读取 ST 正文，不能按梯形图字段取行", entity, name)
+                return
+            first, last = map(int, a.lines.split(":"))
         elif a.command in ("ladder", "draw"):
             if fmt != "ladder":
                 self.issue("unsupported", "非可读梯形图", entity, name)
                 return
+        fields_on_page = {}
         for row in rows:
             if self.role:
-                row, hits = row
+                row, hits, origin = row
                 if count_source:
                     for term in hits:
                         self.term_counts[term]["records"] += 1
+            elif hasattr(a, "lines"):
+                from smc2_hits import line_range
+                total, text = line_range(row["text"], first, last)
+                if total < last:
+                    self.issue("partial", f"正文共 {total} 行，请核对请求区间", entity, name,
+                               "line_range_missing" if text is None else "line_range_clipped",
+                               location=row["location"])
+                    self.cov["line_range_clipped"] = True
+                if text is None:
+                    continue
+                row = dict(row, text=text, start_line=first, end_line=min(total, last), total_lines=total)
             if a.segment and a.segment != row.get("segment"):
                 continue
             data = row["data"] if fmt == "ladder" and not self.role else row
@@ -605,7 +652,20 @@ class Query:
                 match["logic"] = analysis
             if count_source and "unique_source_records" in self.cov:
                 self.cov["unique_source_records"] += 1
+            index = len(self.out["matches"])
             self.emit(match, serialized=serialized)
+            if "contexts" in self.out and index < len(self.out["matches"]):
+                location, path, value, number = origin
+                _, hits = fields_on_page.setdefault((location, path), (value, []))
+                hits.append((index, number))
+        for value, hits in fields_on_page.values():
+            from smc2_hits import context_windows
+            windows, self.context_budget = context_windows(value, hits, a.context, a.chars, self.context_budget)
+            self.out["contexts"].extend(windows)
+            if any(w["truncated"] for w in windows):
+                self.cov["contexts_truncated"] = True
+                self.issue("partial", "上下文超出字符预算，请缩小窗口、减少页长或调大 --chars",
+                           entity, name, "context_limit")
         if self.role or (a.command == "get" and a.all):
             self.cov["partial_targets" if warnings else "searched_targets"] += 1
 
@@ -817,7 +877,8 @@ class Query:
         total = self.cov["total_matches"]
         end = self.args.offset + len(self.out["matches"])
         page = self.args.offset > 0 or end < total
-        clipped = bool(self.truncated_records) or self.cov.get("occurrences_truncated", False)
+        clipped = bool(self.truncated_records) or any(self.cov.get(k) for k in
+                  ("occurrences_truncated", "contexts_truncated", "line_range_clipped"))
         self.cov.update(issues=dict(self.issues), truncated=page or clipped,
                         truncated_records=self.truncated_records, has_more=end < total,
                         next_offset=end if self.args.offset < end < total else None)
@@ -854,7 +915,36 @@ class Query:
             and not self.cov["truncated"] and not self.cov.get("evidence_truncated")
             and not self.cov["skipped_truncated"] and not self.issues.get("not_found")
             and (not needs_source or bool(self.out["evidence"])))
+        if getattr(self.args, "compact", False):
+            compact_page(self.out)
         return self.out
+
+
+def compact_page(page):
+    """Reduce a search page only after coverage, roles and pagination are final."""
+    sources = page["sources"] = []
+    indices = {}
+    for match in page["matches"]:
+        if "data" not in match:  # Keep ambiguous object/OEM choices, not fake source hits.
+            continue
+        owner, member = match.pop("identity"), match.pop("member")
+        key = (owner["id"], owner["path"], member)
+        if key not in indices:
+            indices[key] = len(sources)
+            sources.append({"identity": owner, "member": member, "format": match["format"]})
+        match["source"] = indices[key]
+        match.pop("format")
+        data = match["data"]
+        data.pop("location", None)
+        data.pop("field", None)
+        if not data.get("truncated"):
+            data.pop("total_characters", None)
+            data.pop("returned_characters", None)
+    # Full member digests and read paths remain available without --compact.
+    page.pop("evidence")
+    for key in ("opened_paths", "paths_truncated", "entities", "members", "index_bytes"):
+        page["coverage"].pop(key, None)
+    page["query"] = {k: v for k, v in page["query"].items() if v is not None and v is not False}
 
 
 def export_json(args, result):
