@@ -113,6 +113,28 @@ class ExportST(unittest.TestCase):
         self.assertIn("    xStart : BOOL := TRUE; // 启动 [SLWD RO=1 A=2 NTP=3]\n"
                       "    // END_VAR 说明\nEND_VAR", self.target.read_text(encoding="utf-8"))
 
+    def test_ec_values_round_trip_in_single_line_comments(self):
+        values = ['<ECS><EC EK="[0]" C="全部" /><EC EK="[1]" C="一号 &amp; 二号" /></ECS>',
+                  '<ECS>\r\n<EC EK="[2]" C="路径\\$t // (* *)" />\u2028END_VAR;\n'
+                  'xDone := TRUE;\u0085</ECS>', ""]
+        self.files[TABLE] = ("[SLWD]\n+GN=VAR_INPUT\n++D=BOOL\tN=xStart\tCom=启动\tEC=" + values[0]
+                             + "\n++D=BOOL\tN=xDone\tG=VAR_OUTPUT\tEC=" + values[1] + "\tIV=FALSE"
+                             + "\n++D=INT\tN=Idx\tCom=说明\n继续\tEC=" + values[2])
+        self.pack()
+        result = self.run_cli(*self.job)
+        self.assertTrue(result["verified"])
+        raw = self.target.read_bytes()
+        self.assertTrue(raw.endswith(("\n\n" + LOGIC + "\nEND_FUNCTION_BLOCK\n").encode()))
+        prefix = raw.split(LOGIC.encode())[0].decode()
+        marker = "    // [SLWD EC] "
+        self.assertEqual([json.loads(s[len(marker):]) for s in prefix.splitlines()
+                          if s.startswith(marker)], values)
+        self.assertIn("xStart : BOOL; // 启动", prefix)
+        self.assertIn("xDone : BOOL := FALSE;", prefix)
+        self.assertNotIn("\nxDone := TRUE;", prefix)
+        self.assertIn("    // 继续", prefix)
+        self.assertEqual(set(self.root.iterdir()), {self.target, self.project})
+
     def test_incomplete_ambiguous_and_unsupported_inputs_publish_nothing(self):
         original = dict(self.files)
         for key, value in (
@@ -130,6 +152,8 @@ class ExportST(unittest.TestCase):
             (TABLE, original[TABLE] + "\tG=Other"),
             (TABLE, original[TABLE] + "\tIV=1; xDone := FALSE"),
             (TABLE, original[TABLE] + "\tCom=说明\tIV=1\n 2"),
+            (TABLE, original[TABLE] + "\tIV=1\n+ 2"),
+            (TABLE, original[TABLE] + "\tCom=first\n+ second"),
             (TABLE, original[TABLE] + "\tAT=MC://_MC_AX[1]"),
             (TABLE, original[TABLE].replace("D=INT", "D=INT; END_VAR")),
         ):

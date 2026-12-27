@@ -3,6 +3,7 @@
 from collections import Counter
 from hashlib import sha256
 from itertools import groupby
+import json
 import os
 from pathlib import Path, PureWindowsPath
 import re
@@ -13,7 +14,7 @@ from smc2_hits import _regions
 
 GROUPS = {"VAR_INPUT", "VAR_OUTPUT", "VAR_IN_OUT", "VAR", "VAR_TEMP", "VAR_EXTERNAL"}
 ATTRIBUTES = ("Ord", "R", "RO", "A", "NTP")
-FIELDS = {"N", "D", "G", "GN", "Com", "AT", "IV", "Const", "group", "comment", "location", "raw", *ATTRIBUTES}
+FIELDS = {"N", "D", "G", "GN", "Com", "EC", "AT", "IV", "Const", "group", "comment", "location", "raw", *ATTRIBUTES}
 IDENTIFIER = re.compile(r"[^\W\d]\w*")
 
 
@@ -105,15 +106,22 @@ def _declaration(row):
         notes.append("[SLWD " + " ".join(attrs) + "]")
     line += ";" + (" // " + " ".join(notes) if notes else "")
     raw = row["raw"].splitlines()
-    in_comment = raw[0].split("\t")[-1].startswith("Com=")
+    field = raw[0].rsplit("\t", 1)[-1].partition("=")[0]
     for continuation in raw[1:]:
         prefix, tab, fields = continuation.partition("\t")
-        if prefix.strip():
-            if not in_comment:
+        if prefix.strip() and field != "EC":
+            if field != "Com":
                 raise ExportError("声明续行归属不明")
             line += "\n    // " + prefix.replace("$t", " ")
         if tab:
-            in_comment = fields.split("\t")[-1].startswith("Com=")
+            field = fields.rsplit("\t", 1)[-1].partition("=")[0]
+    if "EC" in row:
+        # JSON escapes CR/LF and controls. Escape the other Unicode line
+        # separators too, so no part of a value can leave the // comment.
+        value = json.dumps(row["EC"], ensure_ascii=False)
+        for char in ("\x85", "\u2028", "\u2029"):
+            value = value.replace(char, f"\\u{ord(char):04x}")
+        line += "\n    // [SLWD EC] " + value
     return line
 
 

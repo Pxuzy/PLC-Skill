@@ -42,6 +42,15 @@ class SlwdIntegrity(unittest.TestCase):
                 self.assertEqual(parse("+Description=visible", "+GN=Next", header=header),
                                  ("empty", [], []))
 
+    def test_ambiguous_plus_continuation_is_not_silently_lost(self):
+        for tail in ("+", "+ 2", "  + second", "+IV=2"):
+            with self.subTest(tail=tail):
+                _, rows, issues = parse("+", "++D=INT\tN=Idx\tIV=1", tail,
+                                        "+GN=VAR_OUTPUT", "++D=BOOL\tN=Done")
+                self.assertEqual([(i.location, i.code) for i in issues], [("L6", "malformed_declaration")])
+                self.assertEqual(rows[-1]["group"], "VAR_OUTPUT")
+        self.assertFalse(parse("++D=INT\tN=Idx", "+Description=visible")[2])
+
     def test_missing_type_or_name_is_not_reconstructed(self):
         for raw in ("++D=\tN=Name", "++D=INT", "++D=BOOL\tN=", "++D=BOOL N=Name"):
             with self.subTest(raw=raw):

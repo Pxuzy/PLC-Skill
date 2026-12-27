@@ -185,7 +185,7 @@ def _xml_payload(root, kind):
     return "xml", rows, []
 
 
-_SLWD_FIELD = re.compile(r"\b(?:D|GN|N|G|Com|AT|IV|RO|Const|Ord|A|NTP)=", re.ASCII)
+_SLWD_FIELD = re.compile(r"\b(?:D|GN|N|G|Com|EC|AT|IV|RO|Const|Ord|R|A|NTP)=", re.ASCII)
 _SLWD_SUSPECT = re.compile(r"(?:\++\s*[DN]\b|D\s*=.*\tN=)", re.ASCII | re.I)
 
 
@@ -216,6 +216,11 @@ def _slwd(text):
             if _SLWD_SUSPECT.match(line):
                 issues.append(DeclarationIssue(f"L{i}", "疑似损坏的 SLWD 声明，未按有效声明读取",
                                                "malformed_declaration"))
+            elif rows and line.startswith("+") and (
+                    not re.match(r"\+[A-Za-z_]\w*=", line) or _SLWD_FIELD.match(line, 1)):
+                # Bare '+' can occur in a table header, but after a declaration
+                # it may be part of a value or comment. Never guess its owner.
+                issues.append(DeclarationIssue(f"L{i}", "SLWD 加号续行归属不明", "malformed_declaration"))
             elif line.startswith("++") or (line and not line.startswith(("[SLWD", "/SLWD", "_", "+"))):
                 issues.append(DeclarationIssue(f"L{i}", "无法识别的 SLWD 声明", "malformed_declaration"))
             continue
@@ -255,6 +260,10 @@ def _slwd(text):
         # A mixed I/O group may contain explicit directions different from GN.
         row["group"] = row.get("G") or group
         row["comment"] = row.get("Com", "").replace("$t", " ")
+        if "EC" in row:
+            # EC is opaque, possibly multiline. Retain its exact value up to
+            # the next physical column, without interpreting XML or $ escapes.
+            row["EC"] = row["raw"].partition("\tEC=")[2].partition("\t")[0]
         rows.append(row)
     return ("slwd" if rows or issues else "empty"), rows, issues
 
