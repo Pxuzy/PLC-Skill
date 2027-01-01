@@ -148,6 +148,10 @@ class ProjectTests(unittest.TestCase):
                 project.read("b")
             self.assertEqual(project.read_bytes, {})
             project.load_oem()
-            with patch.object(smc2_index, "MAX_CACHE_BYTES", 10), self.assertRaises(ValueError):
-                project.read("b")
-            self.assertEqual(project.read_bytes, {"a.oem": 9})
+            # The cache cap bounds retained memory via eviction, not total
+            # work: reading past it evicts the OEM bytes instead of refusing.
+            with patch.object(smc2_index, "MAX_CACHE_BYTES", 10):
+                self.assertEqual(project.read("b"), b"123")
+                self.assertLessEqual(project._cache_bytes, 10)
+                self.assertEqual(project.read("a.oem"), b"<Entity/>")
+            self.assertEqual(project.read_bytes, {"a.oem": 9, "b": 3})

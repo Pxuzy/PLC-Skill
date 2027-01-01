@@ -117,6 +117,35 @@ class BatchTests(unittest.TestCase):
                          ["ambiguous", "error", "error", "error", "error", "error", "partial", "complete"])
         self.assertEqual(batch["results"][-1], self.invoke("list"))
 
+    def test_subquery_parameter_errors_point_to_the_real_cause(self):
+        jobs = [["get", "Main", "--compact"],
+                ["get", "Main", "--full", "--limit", "1"],
+                ["get", "Main", "--lines", "bad"],
+                ["get", "Main", "--fallback-raw", "raw.zip"],
+                ["batch"],
+                ["find", "--unknown=fixture-secret"]]
+        batch = self.invoke("batch", stdin=json.dumps(jobs).encode(), code=2)
+        errors = [r["error"] for r in batch["results"]]
+        self.assertEqual([r["status"] for r in batch["results"]], ["error"] * len(jobs))
+        self.assertEqual(len(set(errors)), len(jobs))
+        self.assertIn("--compact 仅适用于", errors[0])
+        self.assertIn("不可同时指定 --limit", errors[1])
+        self.assertIn("--lines", errors[2])
+        self.assertIn("--fallback-raw 必须配合 --export-st", errors[3])
+        self.assertEqual(errors[4], "子查询不能为 batch")
+        self.assertIn("请单独运行该子查询核对参数", errors[5])
+        self.assertNotIn("fixture-secret", json.dumps(batch))
+        self.assertNotIn("batch", errors[0])
+        # Standalone parameter errors are JSON receipts on stdout.
+        run = subprocess.run([sys.executable, "-B", "-S", "-X", "utf8", str(SCRIPT),
+                              str(self.archive), "get", "Main", "--compact"],
+                             capture_output=True, encoding="utf8")
+        self.assertEqual(run.returncode, 2)
+        self.assertFalse(run.stderr)
+        receipt = json.loads(run.stdout)
+        self.assertEqual(receipt["status"], "error")
+        self.assertIn("--compact 仅适用于", receipt["error"])
+
     def test_invalid_search_options_give_safe_guidance_and_allow_later_queries(self):
         invalid = "fixture/" + self.archive.name
         jobs = [["var", "xSample", "--all", "--type", "Program"],
@@ -153,14 +182,25 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(batch["coverage"]["opened"], 2)
 
     def test_invalid_input_and_missing_archive(self):
-        for body in (b"[]", b"{}", b"\xff", b"[", b" " * 1048576 + b'[["list"]]',
-                     json.dumps([["list"]] * 33).encode()):
+        for body in (b"[]", b"{}", b"\xff", b"[", b" " * 1048576 + b'[["list"]]'):
             with self.subTest(length=len(body)):
                 self.assertEqual(self.invoke("batch", stdin=body, code=2)["status"], "error")
+        # Over-limit batches run the first page and report where to resume.
+        jobs = [["list"]] * 40
+        first = self.invoke("batch", stdin=json.dumps(jobs).encode(), code=2)
+        self.assertEqual(first["status"], "partial")
+        self.assertEqual(len(first["results"]), 32)
+        self.assertEqual(first["coverage"]["next_request"], 32)
+        self.assertEqual(first["coverage"]["requests"], 40)
+        rest = self.invoke("batch", stdin=json.dumps(jobs[32:]).encode())
+        self.assertEqual(rest["status"], "complete")
+        self.assertEqual(len(rest["results"]), 8)
         self.archive.unlink()
         self.assertEqual(self.invoke("batch", stdin=b'[["list"]]', code=2)["status"], "error")
 
     def test_independent_read_counters_keep_global_cache_limit(self):
+        # The cache cap bounds retained bytes via eviction: reads past the
+        # cap succeed by evicting older members, counters stay independent.
         with smc2_index.Project(self.archive) as project:
             project.load_oem()
             project.read(f"s/{uid(2)}.xml")
@@ -170,11 +210,13 @@ class BatchTests(unittest.TestCase):
             project.load_oem()
             self.assertEqual(list(project.read_bytes), ["s/core.oem"])
             with patch.object(smc2_index, "MAX_CACHE_BYTES", sum(total.values())):
-                with self.assertRaisesRegex(ValueError, "超限"):
-                    project.read("meta.log")
+                self.assertTrue(project.read("meta.log"))
+                self.assertLessEqual(project._cache_bytes, sum(total.values()))
                 project.read(f"s/{uid(2)}.xml")
-            self.assertEqual(project.read_bytes, total)
-            self.assertEqual(project.total_reads, total)
+                self.assertLessEqual(project._cache_bytes, sum(total.values()))
+            self.assertEqual(project.read_bytes,
+                             {**total, "meta.log": len(project.read("meta.log"))})
+            self.assertEqual(project.total_reads, project.read_bytes)
 
     def test_scoped_export_is_local_exclusive_and_disabled_in_batch(self):
         target = self.archive.parent / "private-output.json"

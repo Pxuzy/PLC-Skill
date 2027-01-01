@@ -215,6 +215,20 @@ class Ladder(unittest.TestCase):
         self.assertIn("ST:z", drawing)
         self.assertIn("2 items", drawing)
         self.assertLess(len(drawing), 3000)
+        self.assertIn("Topology sketch", drawing)
+        self.assertIn("IST[1 lines]", drawing)
+
+    def test_draw_topology_sketch_without_coordinates(self):
+        row = {"CLs": [{"__type": "LD", "Var": "FaultA"},
+                       {"__type": "LD", "Var": "FaultB", "Y": 1},
+                       {"__type": "ST", "Var": "AnyFault", "X": 1}],
+               "VLs": [{"X": 1}], "CMT": "Fault summary"}
+        drawing = draw_segment(row)
+        self.assertIn("Topology sketch", drawing)
+        self.assertIn("LD:FaultA -- ST:AnyFault", drawing)
+        self.assertIn("LD:FaultB", drawing)
+        self.assertIn("Vertical joins", drawing)
+        self.assertIn("Comment: Fault summary", drawing)
 
 
 class Binary(unittest.TestCase):

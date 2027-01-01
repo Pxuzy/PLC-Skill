@@ -71,10 +71,40 @@ class LogicTests(unittest.TestCase):
                       contact("A", 0, 10**16), {"__type": "LD", "Var": "A"},
                       {"__type": "FB"}, {"__type": []}, {"__type": "HL", "X": 0, "Y": 0}]:
             self.rejected({"CLs": [first, coil(1)]})
-        for tail in [[coil(1, S=True)], [coil(1, RS=True)], [coil(1), coil(2)],
-                     [coil(2)], [contact("B", 0), coil(1)]]:
+        for tail in [[coil(2)], [contact("B", 0), coil(1)]]:
             self.rejected({"CLs": [contact("A", 0), *tail]})
+        # Set/reset and multi-coil rungs now yield labelled candidates.
+        for tail, marker in [([coil(1, S=True)], "(* set *)"), ([coil(1, RS=True)], "(* reset *)"),
+                             ([coil(1), {"__type": "ST", "Var": "Out2", "X": 1, "Y": 1, "Ix": 2}], "Out :=")]:
+            result = analyze_segment({"CLs": [contact("A", 0), *tail],
+                                      "VLs": [{"X": 1, "Y": 0}] if len(tail) > 1 else []})
+            self.assertEqual(result["status"], "candidate", result)
+            self.assertIn(marker, result["expression"])
         self.rejected({"CLs": [contact("A", 0), coil(1)], "disabled": True})
+
+    def test_plain_user_fb_and_inline_st_yield_labelled_candidates(self):
+        block = {"__type": "FB", "Name": "FB_Demo", "Var": "DemoA", "UD": True, "Ix": 3,
+                 "In": [{"__type": "PF", "Arg": "RunEnable"},
+                        {"__type": "PRM", "Arg": "Speed", "Type": "INT", "Var": "SetSpeed", "Ix": 1}],
+                 "Out": [{"__type": "PF", "Arg": "Running"},
+                         {"__type": "PRM", "Arg": "Fault", "Type": "BOOL", "Var": "DemoFault", "Ix": 2}]}
+        row = {"CLs": [block, {"__type": "ST", "Var": "MotorOn", "X": 1}],
+               "VLs": [], "LRI": 4, "RRI": 5}
+        result = analyze_segment(row)
+        self.assertEqual(result["status"], "candidate", result)
+        self.assertIn("candidate call FB_Demo instance DemoA", result["expression"])
+        self.assertIn("Speed:=SetSpeed", result["expression"])
+        self.assertIn("Fault=>DemoFault", result["expression"])
+        self.assertIn("semantics unverified", result["expression"])
+        self.assertIn("MotorOn := @CLs[0].Out[0];", result["expression"])
+        inline = {"CLs": [contact("First", 0),
+                          {"__type": "IST", "TXT": "A := 1;\nB := 2;", "X": 1, "Ix": 1}],
+                  "VLs": [], "LRI": 2, "RRI": 3}
+        result = analyze_segment(inline)
+        self.assertEqual(result["status"], "candidate", result)
+        self.assertIn("inline ST at CLs[1]: 2 lines", result["expression"])
+        self.assertNotIn("A := 1", result["expression"])
+        self.rejected({"CLs": [{"__type": "IST", "TXT": 3, "X": 0}]})
 
     def test_size_limits_bound_exponential_branch_expansion(self):
         row = {"CLs": [contact("A", x) for x in range(81)] + [coil(81)]}

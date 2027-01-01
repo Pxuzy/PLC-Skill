@@ -49,13 +49,93 @@ def local_target(args, filename):
     return parent / path.name
 
 
-def _new_target(args, filename):
+def _is_bare_repository(path):
+    """A bare repo has no .git child; it *is* the git directory.
+
+    Recognize it structurally (HEAD + objects/ + refs/) under a *.git name
+    so an ordinary folder that merely ends in .git is not refused.
+    """
+    return (path.name.endswith(".git") and (path / "HEAD").is_file()
+            and (path / "objects").is_dir() and (path / "refs").is_dir())
+
+
+def _new_target(args, filename, what="源码"):
     target = local_target(args, filename)
-    if any((p / ".git").exists() for p in target.parents):
-        raise ExportError("请将源码导出到仓库外的本地目录")
+    if any((p / ".git").exists() or _is_bare_repository(p) for p in target.parents):
+        suffix = Path(filename).suffix or ".json"
+        raise ExportError(
+            f"拒绝将{what}导出到 Git 仓库内：导出文件可能含工程源码与配置，"
+            f"写进仓库有误提交风险；请改到仓库外已有本地目录的新文件名，"
+            f"如 ../exports/新文件名{suffix}")
     if os.path.lexists(target):
         raise FileExistsError
     return target
+
+
+def landing_info(filename, target):
+    """Report where an export actually landed without echoing local paths.
+
+    The parent directory is resolved before writing, so a symlinked parent
+    silently redirects the file. Receipts never contain local paths, so
+    report only whether resolution changed the parent; the caller knows
+    the name it asked for and can resolve the parent itself to verify.
+    """
+    given = Path(filename).parent
+    differs = given.absolute() != target.parent
+    return {"parent_symlink_resolved": differs,
+            "note": ("父目录经符号链接解析，实际落点为解析后的父目录加文件名；"
+                     "回执不回显本机路径" if differs else
+                     "实际落点为所给父目录加文件名；回执不回显本机路径")}
+
+
+# Fixed receipts per failure code; never echo project content or local paths.
+_INCOMPLETE_MESSAGES = {
+    "encrypted": "FB 正文受库保护，无法导出完整 ST；变量声明可单独查询，"
+                 "原文包不生成是预期结果，未生成任何文件",
+    "ambiguous": "目标不唯一，未导出；请用 find 消歧后传完整 ID 或路径，未生成任何文件",
+    "missing_member": "缺少目标对应的成员文件，未导出；请核对工程完整性，未生成任何文件",
+    "missing_body": "未定位到 FB 正文角色，未导出；请核对目标，未生成任何文件",
+    "missing_variables": "未定位到 FB 声明角色，未导出；请核对目标，未生成任何文件",
+    "no_target_role": "指定范围内未定位到声明或正文角色，未导出，未生成任何文件",
+    "malformed_declaration": "声明表损坏或存疑，未导出；请按成员和行号核对缺口，未生成任何文件",
+    "library_reference": "目标是库引用而非可导出的 FB，未生成任何文件",
+    "unsupported": "载荷格式或角色不受支持，未导出，未生成任何文件",
+    "truncated": "声明或正文超过单条上限被截断，未导出，未生成任何文件",
+    "truncated_records": "声明或正文超过单条上限被截断，未导出，未生成任何文件",
+    "output_limit": "结果超出单次预算，未导出；请缩小范围后重试，未生成任何文件",
+    "evidence_truncated": "成员证据明细被截断，无法确认完整性，未导出，未生成任何文件",
+    "parse_failed": "载荷未能解析，未导出，未生成任何文件",
+    "partial_parse": "载荷仅部分解析，未导出，未生成任何文件",
+    "redacted": "载荷含已遮蔽的敏感字段值，无法确认导出完整，未生成任何文件",
+    "read_failed": "成员读取失败，未导出，未生成任何文件",
+    "copy_not_verified": "无法确认原工程与授权副本的归属，未导出，未生成任何文件",
+    "scope_not_found": "未找到指定范围，未导出，未生成任何文件",
+    "not_found": "未找到目标 FB，未导出；请核对名称、完整路径或 ID，未生成任何文件",
+    "error": "读取工程时出错，未导出，未生成任何文件",
+    "partial": "未取得完整的 FB 声明和正文，未导出；请核对读取缺口，未生成任何文件",
+}
+
+
+def _incomplete(result):
+    cov = result["coverage"]
+    codes = [item.get("code") for item in cov.get("skipped", [])]
+    codes += result.get("partial_reasons", [])
+    if cov.get("truncated_records"):
+        codes.append("truncated")
+    codes.append(result["status"])
+    priority = ("encrypted", "ambiguous", "missing_member", "missing_body",
+                "missing_variables", "no_target_role", "malformed_declaration",
+                "library_reference", "unsupported", "truncated", "truncated_records",
+                "output_limit", "evidence_truncated", "parse_failed", "partial_parse",
+                "redacted",
+                "read_failed", "copy_not_verified", "scope_not_found", "not_found",
+                "error", "partial")
+    code = next((c for c in priority if c in codes),
+                next((c for c in codes if c), "partial"))
+    error = ExportError(_INCOMPLETE_MESSAGES.get(
+        code, "未取得唯一、完整的 FB 声明和正文，未导出，未生成任何文件"))
+    error.code = "truncated" if code == "truncated_records" else code
+    return error
 
 
 def _sources(result):
@@ -63,7 +143,7 @@ def _sources(result):
     if (result["status"] != "complete" or not cov["result_complete"] or cov["truncated"]
             or cov["truncated_records"] or cov.get("output_limited") or cov["skipped"]
             or cov["issues"] or not cov.get("search_complete", True)):
-        raise ExportError("未取得唯一、完整的 FB 声明和正文，请核对目标、保护状态及读取缺口")
+        raise _incomplete(result)
     fb, matches = result["identity"], result["matches"]
     if not fb or fb["type"] != "FunctionBlock" or not IDENTIFIER.fullmatch(fb["name"]):
         raise ExportError("无法确认功能块名称")
@@ -235,6 +315,7 @@ def _publish(target, data):
 def export_st(args, result, *, raw_table=None):
     """Return a bounded receipt even if a failed lookup has many matches."""
     code = None
+    chosen = args.export_st
     try:
         target = _new_target(args, args.export_st)
         fallback = _new_target(args, args.fallback_raw) if hasattr(args, "fallback_raw") else None
@@ -245,6 +326,7 @@ def export_st(args, result, *, raw_table=None):
             if fallback is None:
                 raise
             target = fallback
+            chosen = args.fallback_raw
             data, summary = _source_zip(result, raw_table, body, exc.code)
         _publish(target, data)
     except ExportError as exc:
@@ -257,11 +339,10 @@ def export_st(args, result, *, raw_table=None):
     else:
         return {"status": "complete", "exported": True, "verified": True, **summary,
                 "variables": len(rows), "body_characters": body["total_characters"],
+                "landing": landing_info(chosen, target),
                 "sha256": sha256(data).hexdigest(),
                 **({"source": result["source"]} if "source" in result else {})}
     cov = result["coverage"]
     code = code or (cov["skipped"][0]["code"] if cov["skipped"] else result["status"])
-    if cov.get("truncated_records"):
-        code = "truncated"
     return {"status": "error", "exported": False, "error": error,
             **({"code": code} if code != "complete" else {})}

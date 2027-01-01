@@ -34,7 +34,7 @@ python -B -X utf8 skills/plc-omron-code-locator/scripts/smc2_query.py "sample.sm
 python -B -X utf8 skills/plc-omron-code-locator/scripts/smc2_query.py "sample.smc2" get "ServoControl" --lines 320:380
 python -B -X utf8 skills/plc-omron-code-locator/scripts/smc2_query.py "sample.smc2" text "xReady" --scope "Main" --scope-type Program --whole-word --compact --context 8
 python -B -X utf8 skills/plc-omron-code-locator/scripts/smc2_query.py "sample.smc2" xref "xReady" --scope "Main" --scope-type Program --compact
-python -B -X utf8 skills/plc-omron-code-locator/scripts/smc2_query.py "sample.smc2" ladder "Cycle" --segment 2 --logic --full
+python -B -X utf8 skills/plc-omron-code-locator/scripts/smc2_query.py "sample.smc2" ladder "Cycle" --type Program --segment 2 --logic --full
 ```
 
 同一工程的多项独立查询可以通过 `batch` 共用一次启动。取完整记录时移除局部选项（`--compact`、`--context`、`--lines`），加 `--full` 并核对 `coverage.result_complete`。按需导出、驱动参数和续查方法见 [按范围查询 SMC2](skills/plc-omron-code-locator/references/zip-query-paths.md)。梯形图的原始字段与候选逻辑分开返回，后者不代表已验证的连线。NRBF 二进制仅识别签名，私有流和受保护的程序体不作解码。

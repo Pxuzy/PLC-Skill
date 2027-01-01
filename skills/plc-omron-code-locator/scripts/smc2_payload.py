@@ -31,7 +31,10 @@ class _Tree(ET.TreeBuilder):
     def start(self, tag, attrs):
         self.depth += 1
         self.count += 1
-        if self.depth > 128 or self.count > 200_000:
+        # Node cap bounds tree memory during parsing (checked incrementally,
+        # before the tree is complete); sized so a 100k-entity OEM with
+        # wrapper elements still parses.
+        if self.depth > 128 or self.count > 400_000:
             raise ValueError("XML 层数或节点数超限")
         return super().start(tag, attrs)
 
@@ -72,7 +75,7 @@ def _sensitive(field, value, device):
     if not device:
         return False
     name = re.sub(r"[-_.\s]", "", field)
-    return _DEVICE_ID.fullmatch(name) or (name.casefold() == "address" and any(c in value for c in ".:"))
+    return bool(_DEVICE_ID.search(name)) or (name.casefold() == "address" and any(c in value for c in ".:"))
 
 
 def _redact(node, inherited=False, *, device=False):
@@ -192,7 +195,7 @@ _SLWD_SUSPECT = re.compile(r"(?:\++\s*[DN]\b|D\s*=.*\tN=)", re.ASCII | re.I)
 class DeclarationIssue(str):
     """Keep the parser's text warning interface, without parsing prose in the CLI."""
     def __new__(cls, location, reason, code="partial_parse"):
-        warning = super().__new__(cls, f"{location} {reason}")
+        warning = super().__new__(cls, f"{location} {reason}" if location else reason)
         warning.location = location
         warning.code = code
         return warning
@@ -379,7 +382,11 @@ def parse_payload(raw: bytes, kind: str, *, device=False, field=None) -> tuple[s
             redacted = _redact(root, device=device)
             fmt, rows, issues = _xml_payload(root, kind)
             if redacted:
-                issues.append("已隐藏 XML 敏感字段值，如需核对请在本地查看")
+                # Masking is not a parse failure: give it its own code so a
+                # weak agent does not read it as "data could not be read".
+                issues.append(DeclarationIssue(
+                    "", "已遮蔽 XML 敏感字段值（结构完整，仅值不显示），"
+                        "如需核对请在本地查看", "redacted"))
             return fmt, rows, issues
         if re.match(r"(?:\[SLWD(?:[ \t][^\]\r\n]*)?\]|/SLWD(?:[ \t][^\r\n]*)?)(?=\s|$)", head):
             result = _slwd(text)
@@ -407,7 +414,8 @@ def draw_segment(segment: dict) -> str:
                 skipped += 1
                 continue
             typ = item.get("__type", "?")
-            value = item.get("Var") or item.get("Name") or item.get("Label")
+            value = (item.get("Name") or item.get("Var")) if typ in ("FB", "F") else \
+        (item.get("Var") or item.get("Name") or item.get("Label"))
             label = str(typ)[:8] + (":" + value[:12] if isinstance(value, str) else "")
             if typ == "LD" and item.get("Not") is True:
                 label = "!" + label
@@ -428,4 +436,60 @@ def draw_segment(segment: dict) -> str:
         lines.append(line.rstrip())
     if cells or skipped:
         lines.append(f"Omitted: {len(cells)} cells, {skipped} items (limits or missing X/Y)")
+    if skipped:
+        lines.extend(_topology_sketch(segment))
     return "\n".join(lines)
+
+
+def _topology_label(item):
+    typ = item.get("__type", "?") if isinstance(item, dict) else "?"
+    if typ == "HL":
+        return "---"
+    if typ == "IST":
+        text = item.get("TXT")
+        return f"IST[{text.count(chr(10)) + bool(text)} lines]" if isinstance(text, str) else "IST"
+    value = (item.get("Name") or item.get("Var")) if typ in ("FB", "F") else \
+        (item.get("Var") or item.get("Name") or item.get("Label"))
+    label = str(typ)[:8] + (":" + value[:24] if isinstance(value, str) else "")
+    if typ == "LD" and item.get("Not") is True:
+        label = "!" + label
+    if typ in ("FB", "F"):
+        pins = []
+        for side in ("In", "Out"):
+            args = [str(pin.get("Arg", ""))[:16] for pin in item.get(side, [])
+                    if isinstance(pin, dict)][:6]
+            if args:
+                pins.append(side + "(" + ",".join(args) + ")")
+        if pins:
+            label += " " + " ".join(pins)
+    return "".join(c if c.isprintable() else "?" for c in label)[:96]
+
+
+def _topology_sketch(segment):
+    """Text topology when coordinates are missing: rows by Y, order by X/index.
+
+    Series/parallel structure only; wiring stays unverified and the raw
+    segment remains the evidence. Bounded like the coordinate preview.
+    """
+    items = [item for item in segment.get("CLs", []) if isinstance(item, dict)][:80]
+    if not items:
+        return []
+    def coord(item, key):
+        value = item.get(key)
+        return value if type(value) is int and abs(value) < 1_000_000 else 0
+    rows = {}
+    for index, item in enumerate(items):
+        rows.setdefault(coord(item, "Y"), []).append((coord(item, "X"), index, item))
+    lines = ["Topology sketch (missing coordinates; series order by X/index, rows by Y, wiring unverified):"]
+    for y in sorted(rows)[:16]:
+        chain = " -- ".join(_topology_label(item) for _, _, item in sorted(rows[y]))
+        lines.append(f"| Y{y}: {chain} --|")
+    joins = sorted({coord(v, "X") for v in segment.get("VLs", []) if isinstance(v, dict)})
+    if joins:
+        lines.append("Vertical joins (VLs) at X: " + ",".join(map(str, joins[:16]))
+                     + " (parallel branches merge there, unverified)")
+    comment = segment.get("CMT")
+    if isinstance(comment, str) and comment.strip():
+        text = "".join(c if c.isprintable() else "?" for c in comment.strip())[:80]
+        lines.append("Comment: " + text)
+    return lines

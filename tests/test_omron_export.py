@@ -326,6 +326,44 @@ class ExportST(unittest.TestCase):
                 self.assertNotIn("matches", out)
                 self.assertEqual(list(self.root.iterdir()), [self.project])
 
+    def test_incomplete_receipts_name_the_code_specific_cause(self):
+        original = dict(self.files)
+        cases = []
+        # Protected body: variables stay queryable and no raw bundle is expected.
+        self.files[BODY] = "<EncryptedFile>protected-text</EncryptedFile>"
+        self.pack()
+        encrypted = self.run_cli(*self.auto, code=2)
+        cases.append(encrypted)
+        self.assertEqual(encrypted["code"], "encrypted")
+        self.assertIn("正文受库保护", encrypted["error"])
+        self.assertIn("变量声明可单独查询", encrypted["error"])
+        self.assertIn("原文包不生成是预期结果", encrypted["error"])
+        self.assertFalse(self.target.exists() or self.bundle.exists())
+        variables = subprocess.run([sys.executable, "-B", "-S", "-X", "utf8", str(SCRIPT),
+                                    str(self.project), "get", "FB_示例", "--type",
+                                    "FunctionBlock", "--part", "variables"],
+                                   capture_output=True, encoding="utf8")
+        self.assertEqual(json.loads(variables.stdout)["status"], "complete")
+        for key, value, code in (
+                (OEM, original[OEM].replace('type="Program"', 'type="FunctionBlock"'), "ambiguous"),
+                (OEM, original[OEM].replace("FB_示例", "Missing"), "not_found"),
+                (BODY, None, "missing_member"),
+                (TABLE, None, "missing_member")):
+            with self.subTest(code=code, member=key):
+                self.files = dict(original)
+                if value is None:
+                    del self.files[key]
+                else:
+                    self.files[key] = value
+                self.pack()
+                out = self.run_cli(*self.auto, code=2)
+                cases.append(out)
+                self.assertEqual(out["code"], code)
+                self.assertFalse(out["exported"])
+                self.assertEqual(list(self.root.iterdir()), [self.project])
+        errors = [c["error"] for c in cases]
+        self.assertEqual(len(set(errors)), len(errors) - 1)  # Two missing_member cases share a cause.
+
     def test_filters_paging_other_formats_and_batch_cannot_write_st(self):
         self.pack()
         for args in (["--part", "body"], ["--type", "Program"], ["--offset", "1"],

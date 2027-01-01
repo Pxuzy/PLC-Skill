@@ -116,10 +116,28 @@ def xref(args, project, query):
         status = "partial"
     meta = {**vars(args), "archive": declarations["query"]["archive"]}
     meta.pop("export", None)
+    # Top-level summary so a weak agent reading only the envelope does not
+    # mistake the absent top-level matches list for "not found"; the real
+    # records stay in declarations/references.
+    def side(part):
+        cov = part["coverage"]
+        return {"status": part["status"],
+                "total_matches": cov.get("total_matches", len(part["matches"])),
+                "returned": cov.get("returned", len(part["matches"]))}
+    sides = (side(declarations), side(references))
+    summary = {"declarations": sides[0], "references": sides[1],
+               "total_matches": sum(s["total_matches"] for s in sides),
+               "returned": sum(s["returned"] for s in sides)}
     return {
         "query": meta,
-        "status": status, "declarations": declarations, "references": references,
+        "status": status,
+        "summary": summary,
+        "partial_reasons": list(dict.fromkeys(
+            reason for part in parts for reason in part.get("partial_reasons", []))),
+        "declarations": declarations, "references": references,
         "coverage": {"opened": len(reads), "read_bytes": sum(reads.values()),
+                     "total_matches": summary["total_matches"],
+                     "returned": summary["returned"],
                      "search_complete": searched, "truncated": clipped,
                      "result_complete": all(p["coverage"]["result_complete"] for p in parts),
                      "returned_roles": dict(roles), "binding": "unverified"},

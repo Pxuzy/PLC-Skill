@@ -321,22 +321,77 @@ class QueryTests(unittest.TestCase):
                 run = subprocess.run([sys.executable, "-B", str(SCRIPT), str(self.archive), *args],
                                      capture_output=True)
                 self.assertEqual(run.returncode, 2)
-                self.assertFalse(run.stdout)
-                self.assertTrue(run.stderr)
+                self.assertFalse(run.stderr)
+                receipt = json.loads(run.stdout)
+                self.assertEqual(receipt["status"], "error")
+                self.assertTrue(receipt["error"])
+                self.assertEqual(receipt["coverage"]["opened"], 0)
 
     def test_search_type_is_a_role_not_a_scope(self):
         for cmd, role in (("var", "Variables"), ("text", "PouBody")):
             run = subprocess.run([sys.executable, "-B", "-X", "utf8", str(SCRIPT), str(self.archive),
                                   cmd, "xSample", "--all", "--type", "Program"],
                                  capture_output=True, encoding="utf8")
-            self.assertEqual((run.returncode, run.stdout), (2, ""))
-            self.assertIn(role, run.stderr)
-            self.assertIn("--scope-type", run.stderr)
-            self.assertNotIn(self.archive.name, run.stderr)
+            self.assertEqual(run.returncode, 2)
+            self.assertFalse(run.stderr)
+            receipt = json.loads(run.stdout)
+            self.assertEqual(receipt["status"], "error")
+            self.assertIn(role, receipt["error"])
+            self.assertIn("--scope-type", receipt["error"])
+            self.assertNotIn(self.archive.name, run.stdout)
             good = self.run_query(cmd, "xSample", "--scope", "Main", "--scope-type", "Program",
                                   "--type", role.lower())
             self.assertEqual(good["status"], "complete")
             self.assertTrue(good["coverage"]["search_complete"])
+
+    def test_fuzzy_name_miss_returns_near_candidates(self):
+        self.data["s/core.oem"] = self.data["s/core.oem"].replace(
+            "</sysmac>",
+            f'<Entity name="FB_WindSafetyCheck" type="FunctionBlock" id="{uid(20)}"/></sysmac>')
+        for term in ("FB_WindSafetyChek", "FBWindSafetyCheck",
+                     "WindSaftey", "风速报警"):
+            with self.subTest(term=term):
+                out = self.run_query("find", term)
+                self.assertEqual(out["status"], "not_found")
+                names = [s["name"] for s in out["suggestions"]]
+                self.assertIn("FB_WindSafetyCheck", names)
+        got = self.run_query("get", "FB_WindSafetyChek")
+        self.assertEqual(got["status"], "not_found")
+        self.assertEqual(got["suggestions"][0]["name"], "FB_WindSafetyCheck")
+        exact = self.run_query("find", "FB_WindSafetyCheck")
+        self.assertEqual(exact["status"], "complete")
+        self.assertNotIn("suggestions", exact)
+
+    def test_stdout_budget_caps_full_output_with_resume_hint(self):
+        self.data[f"s/{uid(3)}.xml"] = (
+            "<StructuredTextModel><Text>" + "a:=1;\n" * 120000 +
+            "</Text></StructuredTextModel>")
+        with ZipFile(self.archive, "w") as z:
+            for key, value in self.data.items():
+                z.writestr(key, value)
+        run = subprocess.run([sys.executable, "-B", str(SCRIPT), str(self.archive),
+                              "get", "--all", "--part", "both", "--full"],
+                             capture_output=True)
+        self.assertLessEqual(len(run.stdout), 500_000)
+        out = json.loads(run.stdout)
+        self.assertEqual(out["status"], "partial")
+        self.assertTrue(out["coverage"]["output_limited"])
+        self.assertIn("output_limit", out["partial_reasons"])
+
+    def test_parameter_error_is_json_on_stdout(self):
+        run = subprocess.run([sys.executable, "-B", "-X", "utf8", str(SCRIPT),
+                              str(self.archive), "find", "Main", "--limit", "100000"],
+                             capture_output=True, encoding="utf8")
+        self.assertEqual(run.returncode, 2)
+        self.assertFalse(run.stderr)
+        receipt = json.loads(run.stdout)
+        self.assertEqual(receipt["status"], "error")
+        self.assertIn("limit", receipt["error"])
+        run = subprocess.run([sys.executable, "-B", "-X", "utf8", str(SCRIPT),
+                              str(self.archive), "find", "Main", "--unknown=fixture-secret"],
+                             capture_output=True, encoding="utf8")
+        self.assertEqual(json.loads(run.stdout)["status"], "error")
+        self.assertNotIn("fixture-secret", run.stdout + run.stderr)
 
     def test_search_missing_scope_zero_roles_and_ambiguity(self):
         missing = self.run_query("text", "x", "--scope", "Nowhere")
@@ -519,7 +574,72 @@ class QueryTests(unittest.TestCase):
         result = self.run_query("draw", uid(4), "--segment", "1")
         self.assertIn("sketch", result["matches"][0]["drawing"])
         self.assertNotIn("sketch", result["matches"][0]["data"])
-        self.assertEqual(self.run_query("ladder", uid(4), "--segment", "99")["status"], "not_found")
+        missing = self.run_query("ladder", uid(4), "--segment", "99")
+        self.assertEqual(missing["status"], "not_found")
+        self.assertEqual(missing["available_segments"], [1, 2])
+        self.assertEqual(missing["coverage"]["segment_range"], [1, 2])
+        beyond = self.run_query("ladder", uid(4), "--limit", "1", "--offset", "99")
+        self.assertEqual(beyond["status"], "complete")
+        self.assertEqual(beyond["partial_reasons"], [])
+        self.assertTrue(beyond["coverage"]["offset_beyond_total"])
+        self.assertFalse(beyond["coverage"]["truncated"])
+
+    def test_ladder_and_draw_default_to_program_over_task_mirror(self):
+        self.data["s/core.oem"] = self.data["s/core.oem"].replace("</sysmac>", f"""
+          <Entity type="Program" name="LadderMain" id="{uid(20)}">
+            <Entity type="PouBody" name="Cycle" subtype="MultipartLadder" id="{uid(21)}"/>
+          </Entity>
+          <Entity type="TaskConfiguration" name="Tasks2" id="{uid(24)}">
+            <Entity type="NexAssociatedProgram" name="LadderMain" id="{uid(22)}">
+              <Entity type="PouBody" name="Cycle" subtype="MultipartLadder" id="{uid(23)}"/>
+            </Entity>
+          </Entity></sysmac>""")
+        self.data[f"s/{uid(21)}.xml"] = self.data[f"s/{uid(23)}.xml"] = self.data[f"s/{uid(4)}.xml"]
+        for cmd in ("ladder", "draw"):
+            result = self.run_query(cmd, "LadderMain")
+            self.assertEqual(result["status"], "complete")
+            self.assertEqual(result["identity"]["id"], uid(20))
+            self.assertEqual(len(result["matches"]), 2)
+        # Explicit type, ID and full path still reach the mirror itself.
+        for target in (("LadderMain", "--type", "NexAssociatedProgram"),
+                       (uid(22),), ("/Tasks2/LadderMain",)):
+            result = self.run_query("ladder", *target)
+            self.assertEqual(result["status"], "complete")
+            self.assertEqual(result["identity"]["id"], uid(22))
+        # Fuzzy suggestions drop the task mirror when the Program is present.
+        fuzzy = self.run_query("ladder", "LadderMai")
+        self.assertEqual([x["name"] for x in fuzzy["suggestions"]], ["LadderMain"])
+        self.assertEqual(fuzzy["suggestions"][0]["type"], "Program")
+        # No Program candidate falls back to the full pool.
+        fallback = self.run_query("ladder", "Cycle")
+        self.assertEqual(fallback["status"], "ambiguous")
+        self.assertTrue(all(m["identity"]["type"] == "PouBody" for m in fallback["matches"]))
+        # Duplicate Programs stay ambiguous, without the mirror as a candidate.
+        self.data["s/core.oem"] = self.data["s/core.oem"].replace('name="Other"', 'name="LadderMain"')
+        duplicate = self.run_query("ladder", "LadderMain")
+        self.assertEqual(duplicate["status"], "ambiguous")
+        self.assertEqual([m["identity"]["type"] for m in duplicate["matches"]],
+                         ["Program", "Program"])
+
+    def test_partial_reasons_separate_paging_from_real_gaps(self):
+        complete = self.run_query("find", "Main")
+        self.assertEqual((complete["status"], complete["partial_reasons"]), ("complete", []))
+        page = self.run_query("find", "--type", "PouBody", "--limit", "1")
+        self.assertEqual((page["status"], page["partial_reasons"]), ("partial", ["pagination"]))
+        clipped = self.run_query("get", "Main", "--part", "body", "--chars", "5")
+        self.assertEqual(clipped["status"], "partial")
+        self.assertEqual(clipped["partial_reasons"], ["truncated_records"])
+        encrypted = self.run_query("get", "Secret")
+        self.assertEqual((encrypted["status"], encrypted["partial_reasons"]),
+                         ("encrypted", ["encrypted"]))
+        missing = self.run_query("get", "Other", "--part", "body")
+        self.assertEqual((missing["status"], missing["partial_reasons"]),
+                         ("partial", ["missing_member"]))
+        both = self.run_query("get", "--all", "--part", "both", "--limit", "1")
+        self.assertEqual(both["status"], "partial")
+        self.assertEqual(both["partial_reasons"][0], "pagination")
+        self.assertIn("encrypted", both["partial_reasons"])
+        self.assertIn("missing_member", both["partial_reasons"])
 
     def test_ladder_source_keys_cannot_replace_metadata_or_derived_results(self):
         raw = {"CLs": [{"__type": "LD", "Var": "Start", "X": 0, "Y": 0},
@@ -563,12 +683,22 @@ class QueryTests(unittest.TestCase):
         first = self.run_query("ladder", uid(4))
         self.assertEqual(first["coverage"]["next_offset"], 40)
         self.assertFalse(first["coverage"]["result_complete"])
+        # 507 logic-annotated segments exceed the 500 KB stdout budget:
+        # the first page is partial and the rest resumes via next_offset.
         out = self.run_query("ladder", uid(4), "--logic", "--full")
-        self.assertEqual(out["status"], "complete")
+        self.assertEqual(out["status"], "partial")
         cov = out["coverage"]
-        self.assertTrue(cov["result_complete"])
-        self.assertEqual((cov["returned"], cov["opened"], cov["truncated_records"]), (507, 2, 0))
-        self.assertEqual(cov["logic"], {"candidate": 506, "unverified": 1})
+        self.assertTrue(cov["output_limited"])
+        self.assertFalse(cov["result_complete"])
+        self.assertEqual(cov["opened"], 2)
+        collected = list(out["matches"])
+        while cov["next_offset"] is not None:
+            page = self.run_query("ladder", uid(4), "--logic", "--full",
+                                  "--offset", str(cov["next_offset"]))
+            collected.extend(page["matches"])
+            cov = page["coverage"]
+        self.assertEqual(len(collected), 507)
+        out = dict(out, matches=collected)
         for number, (expected, match) in enumerate(zip(source, out["matches"]), 1):
             self.assertEqual(match["segment"], number)
             self.assertTrue(match["data"] == expected)
@@ -590,12 +720,13 @@ class QueryTests(unittest.TestCase):
         for cmd in ("ladder", "draw"):
             result = self.run_query(cmd, uid(4), "--logic", "--full")
             self.assertEqual(result["coverage"]["network"], {"candidate": 1, "unverified": 1})
-            self.assertEqual(result["coverage"]["logic"], {"unverified": 2})
+            self.assertEqual(result["coverage"]["logic"], {"candidate": 1, "unverified": 1})
             self.assertEqual(result["coverage"]["opened"], 2)
             self.assertTrue(result["coverage"]["result_complete"])
             self.assertEqual([m["data"] for m in result["matches"]], [row, bad])
             first, second = (m["logic"] for m in result["matches"])
-            self.assertIsNone(first["expression"])
+            self.assertIn("candidate call", first["expression"])
+            self.assertIn("semantics unverified", first["expression"])
             self.assertEqual(first["network"]["status"], "candidate")
             self.assertEqual(first["network"]["nodes"][0]["kind"], "comparison")
             self.assertEqual(second["network"]["status"], "unverified")
@@ -628,8 +759,11 @@ class QueryTests(unittest.TestCase):
         self.assertEqual(out["status"], "partial")
         self.assertFalse(cov["result_complete"] or cov["search_complete"])
         self.assertEqual((cov["truncated_records"], cov["missing_roles"], cov["unread_targets"]), (1, 1, 2))
-        self.assertEqual({x["code"] for x in cov["skipped"]}, {"missing_variables", "encrypted", "missing_member"})
-        self.assertIsNone(cov["next_offset"])
+        self.assertLessEqual({"missing_variables", "encrypted", "missing_member"},
+                             {x["code"] for x in cov["skipped"]})
+        # The 500 KB stdout budget clips this page and says how to resume.
+        self.assertTrue(cov["output_limited"])
+        self.assertIn("output_limit", out["partial_reasons"])
         self.assertNotIn("protected-text", json.dumps(out))
         self.data["other/core.oem"] = self.data["s/core.oem"]
         out = self.run_query("get", "--all", "--part", "both", "--full")

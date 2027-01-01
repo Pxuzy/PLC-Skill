@@ -8,13 +8,22 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Optional
 
-MAX_ENTRIES = 5_000
+# Limits sized for large real projects (multi-axis/multi-station Sysmac
+# exports), not just the samples seen so far. Bomb resistance does not rest
+# on entry/OEM counts: declared member/total sizes are checked before any
+# decompression, every read is capped at the declared size + 1 and length
+# verified, retained cache bytes are bounded (with eviction, see read()),
+# and XML parsing has its own depth/node caps. Entry count is paired with
+# a total name-character budget so index memory stays bounded even with
+# maximally long adversarial names.
+MAX_ENTRIES = 50_000
+MAX_NAME_CHARS = 16 * 1024**2
 MAX_TOTAL_BYTES = 512 * 1024**2
 MAX_MEMBER_BYTES = 256 * 1024**2
-MAX_READ_BYTES = 32 * 1024**2
-MAX_OEM_BYTES = 8 * 1024**2
+MAX_READ_BYTES = 64 * 1024**2
+MAX_OEM_BYTES = 32 * 1024**2
 MAX_CACHE_BYTES = 128 * 1024**2
-MAX_ENTITIES = 50_000
+MAX_ENTITIES = 100_000
 
 
 def _prompt_zip():
@@ -81,8 +90,9 @@ def _entities(root):
             path = (entities[parent]["path"] if parent is not None else "") + "/" + label
             # A long ancestor name would otherwise be copied into every descendant.
             path_chars += len(path)
-            if len(entities) >= MAX_ENTITIES or len(path) > 4096 or path_chars > 8 * 1024**2:
-                raise ValueError("OEM 对象数或路径长度超限")
+            if len(entities) >= MAX_ENTITIES or len(path) > 4096 or path_chars > 16 * 1024**2:
+                raise ValueError("OEM 对象数或路径长度超限；请在 Sysmac Studio 中拆分工程后"
+                                 "分别导出子工程，或用 --oem 指定单个 OEM 成员再查")
             item.update(parent=parent, path=path, attrs=attrs)
             parent = len(entities)
             entities.append(item)
@@ -135,6 +145,7 @@ class Project:
         self.members, self.read_bytes, self.total_reads = {}, {}, {}
         self.oem, self.entities, self.nodes = None, [], []
         self._files, self._cache = {}, {}
+        self._cache_bytes = 0
         info = _checked_stat(self.path)
         self.is_directory = stat.S_ISDIR(info.st_mode)
         if self.is_directory:
@@ -158,6 +169,7 @@ class Project:
         self._open = False
         self._zip_key = None
         self._cache.clear()
+        self._cache_bytes = 0
         if self._archive:
             self._archive.close()
             self._archive = None
@@ -184,9 +196,12 @@ class Project:
     def _index(self, entries):
         seen = {}
         total = 0
+        name_chars = 0
         for name, directory, size in entries:
-            if len(seen) >= MAX_ENTRIES:
-                raise ValueError("工程目录项数量超限")
+            if len(seen) >= MAX_ENTRIES or name_chars + len(name) > MAX_NAME_CHARS:
+                raise ValueError("工程目录项数量或成员名总长超限；请在 Sysmac Studio 中拆分工程，"
+                                 "或提供解包副本中目标设备子目录后再查")
+            name_chars += len(name)
             parts = name.split("/")
             if (len(name) > 4096 or len(parts) > 128 or any(c in name for c in "\0\\:")
                     or any(not part or part.endswith((".", " ")) for part in parts)):
@@ -256,9 +271,12 @@ class Project:
             self.read_bytes[path] = len(self._cache[path])
             return self._cache[path]
         size = self.members[path]
-        limit = MAX_OEM_BYTES if path.casefold().endswith(".oem") else MAX_READ_BYTES
-        if size > limit or sum(self.total_reads.values()) + size > MAX_CACHE_BYTES:
-            raise ValueError(f"单项或累计读取字节数超限 {path}")
+        is_oem = path.casefold().endswith(".oem")
+        limit = MAX_OEM_BYTES if is_oem else MAX_READ_BYTES
+        if size > limit or size > MAX_CACHE_BYTES:
+            hint = ("请在 Sysmac Studio 中拆分工程后分别导出子工程" if is_oem else
+                    "文本成员可用 raw 流式分片取原文；结构化解析请缩小目标或拆分工程")
+            raise ValueError(f"单项读取字节数超限 {path}；{hint}")
         try:
             with self._open_member(path) as stream:
                 data = stream.read(size + 1)
@@ -267,8 +285,160 @@ class Project:
         self.read_bytes[path] = self.total_reads[path] = len(data)
         if len(data) != size:
             raise ValueError(f"成员实际长度与索引不符 {path}")
+        # The cache cap bounds retained memory, not total work: evict older
+        # members (oldest first) instead of refusing later reads in a batch.
+        # Evicted members are simply re-read and re-verified on next access.
+        while self._cache and self._cache_bytes + size > MAX_CACHE_BYTES:
+            old = next(iter(self._cache))
+            self._cache_bytes -= len(self._cache.pop(old))
         self._cache[path] = data
+        self._cache_bytes += size
         return data
+
+    def read_text_window(self, path: str, offset: int, chars: int) -> dict:
+        """Stream-decode one oversized text member, returning a char window.
+
+        Degradation path for members above MAX_READ_BYTES: memory stays
+        bounded by the window plus one chunk, however large the member is
+        (declared size is already capped by MAX_MEMBER_BYTES and the actual
+        byte count is verified). Offsets count characters of the masked
+        text stream, so pages are stable across calls; sensitive
+        ``key=value`` lines are masked during the scan even when the key
+        lies before the requested window. No structured outline is built.
+        """
+        import codecs
+        import re
+        from hashlib import sha256
+
+        if not self._open or path not in self.members:
+            raise ValueError(f"工程未打开或成员不存在 {path!r}")
+        size = self.members[path]
+        sensitive = re.compile(r"password|token|secret|密码|口令", re.I)
+        digest = sha256()
+        total_bytes = 0
+        head = b""
+        decoder = None
+        encoding = "utf-8"
+        # Masked-stream state: current line prefix (before = or :) decides
+        # sensitivity; once sensitive, the rest of the line is dropped.
+        line_prefix = ""
+        line_state = "prefix"  # prefix | value | masked
+        masked_lines = 0
+        position = 0  # chars emitted into the masked stream so far
+        window = []
+
+        def emit(text):
+            nonlocal position
+            start = position
+            position += len(text)
+            lo, hi = max(start, offset), min(position, offset + chars)
+            if lo < hi:
+                window.append(text[lo - start:hi - start])
+
+        def feed(text):
+            # Line-segment processing (never char-by-char): each state
+            # consumes up to the next newline in one slice.
+            nonlocal line_state, line_prefix, masked_lines
+            while text:
+                if line_state == "masked":
+                    end = text.find("\n")
+                    if end < 0:
+                        return
+                    emit("\n")
+                    line_state = "prefix"
+                    text = text[end + 1:]
+                    continue
+                if line_state == "value":
+                    end = text.find("\n")
+                    if end < 0:
+                        emit(text)
+                        return
+                    emit(text[:end + 1])
+                    line_state = "prefix"
+                    text = text[end + 1:]
+                    continue
+                # prefix: decide sensitivity from the part before = or :,
+                # looking at most 1025 chars into the line.
+                end = text.find("\n")
+                segment = text if end < 0 else text[:end]
+                head = line_prefix + segment[:1025 - len(line_prefix)]
+                separators = [i for i in (head.find("="), head.find(":")) if i >= 0]
+                if separators:
+                    cut = min(separators)
+                    key = head[:cut]
+                    if sensitive.search(key):
+                        emit(key + head[cut] + " [redacted]")
+                        masked_lines += 1
+                        line_state = "masked"
+                    else:
+                        emit(line_prefix + segment[:cut - len(line_prefix) + 1])
+                        line_state = "value"
+                    text = segment[cut - len(line_prefix) + 1:] + ("\n" if end >= 0 else "") + (text[end + 1:] if end >= 0 else "")
+                    line_prefix = ""
+                    continue
+                if end >= 0:
+                    emit(line_prefix + segment + "\n")
+                    line_prefix = ""
+                    text = text[end + 1:]
+                elif len(line_prefix) + len(segment) > 1024:
+                    # No separator in a long prefix: not a key=value line.
+                    emit(line_prefix + segment)
+                    line_prefix = ""
+                    line_state = "value"
+                    return
+                else:
+                    line_prefix += segment
+                    return
+
+
+        try:
+            with self._open_member(path) as stream:
+                chunk = stream.read(256 * 1024)
+                while chunk:
+                    total_bytes += len(chunk)
+                    if total_bytes > size:
+                        raise ValueError(f"成员实际长度与索引不符 {path}")
+                    digest.update(chunk)
+                    if decoder is None:
+                        head = chunk[:4096]
+                        for bom, name in ((codecs.BOM_UTF32_LE, "utf-32-le"),
+                                          (codecs.BOM_UTF32_BE, "utf-32-be"),
+                                          (codecs.BOM_UTF16_LE, "utf-16-le"),
+                                          (codecs.BOM_UTF16_BE, "utf-16-be"),
+                                          (codecs.BOM_UTF8, "utf-8-sig")):
+                            if chunk.startswith(bom):
+                                encoding = name
+                                break
+                        decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
+                        if encoding == "utf-8" and b"\x00" in head:
+                            # Binary member: refuse without decompressing the rest.
+                            self.read_bytes[path] = self.total_reads[path] = total_bytes
+                            return {"text": "", "total_characters": 0, "offset": offset,
+                                    "returned_characters": 0, "next_offset": None,
+                                    "masked_lines": 0, "sha256": None, "binary": True,
+                                    "nrbf": head.startswith(
+                                        b"\x00\x01\x00\x00\x00\xff\xff\xff\xff")}
+                    text = decoder.decode(chunk)
+                    if total_bytes == len(chunk) and text.startswith("\ufeff"):
+                        text = text[1:]
+                    feed(text)
+                    chunk = stream.read(256 * 1024)
+                if decoder is not None:
+                    feed(decoder.decode(b"", final=True))
+        except (zipfile.BadZipFile, RuntimeError, EOFError, zlib.error) as exc:
+            raise ValueError(f"无法读取 ZIP 成员 {path} {exc}") from exc
+        if total_bytes != size:
+            raise ValueError(f"成员实际长度与索引不符 {path}")
+        if line_state == "prefix" and line_prefix:
+            emit(line_prefix)
+        self.read_bytes[path] = self.total_reads[path] = size
+        text = "".join(window)
+        return {"text": text, "total_characters": position, "offset": offset,
+                "returned_characters": len(text),
+                "next_offset": offset + len(text) if offset + len(text) < position else None,
+                "masked_lines": masked_lines, "sha256": digest.hexdigest(),
+                "binary": encoding == "utf-8" and b"\x00" in head,
+                "nrbf": head.startswith(b"\x00\x01\x00\x00\x00\xff\xff\xff\xff")}
 
     def load_oem(self, preferred: Optional[str] = None):
         if not self._open:

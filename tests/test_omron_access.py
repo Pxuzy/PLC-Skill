@@ -84,7 +84,9 @@ class AccessTests(unittest.TestCase):
         for args in ((flag, "DO_NOT_ECHO"), (flag + "=" + "DO_NOT_ECHO",), ("--password", "DO_NOT_ECHO"),
                      ("--zip-password", "DO_NOT_ECHO"), ("--authorized-copy", str(self.copy), flag)):
             result = self.cli("get", "Main", *args)
-            self.assertEqual((result.returncode, result.stdout), (2, b""))
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(json.loads(result.stdout)["status"], "error")
+            self.assertNotIn(b"DO_NOT_ECHO", result.stdout + result.stderr)
         jobs = [["get", "Secret", "--authorized-copy", str(self.copy)], ["list", flag], ["list"]]
         result = json.loads(self.cli("batch", stdin=json.dumps(jobs).encode()).stdout)
         self.assertEqual([r["status"] for r in result["results"]], ["error", "error", "complete"])

@@ -11,7 +11,7 @@ _VAR = re.compile(r"(?:[^\W\d]\w*(?:\[\d+\])?)(?:\.[^\W\d]\w*(?:\[\d+\])?)*")
 _KEYS = {"LD": {"Var", "Not"}, "HL": set(), "ST": {"Var", "S", "RS"}}
 _COMMON = {"__type", "Ix", "X", "Y"}
 _COILS = {"coil", "set", "reset"}
-_ACTIONS = {"move", "arithmetic", "conversion", "user_block"}
+_ACTIONS = {"move", "arithmetic", "conversion", "user_block", "inline_st"}
 _MAX_ITEMS = 80
 _MAX_EXPR = 2048
 
@@ -76,6 +76,17 @@ def _node(cell, field):
             return describe_call(cell, field)
         except ValueError as exc:
             raise ValueError(f"{field} {exc}") from None
+    if typ == "IST":
+        # Inline ST box: report its presence and size only. The source text
+        # itself stays in the raw segment; never interpolate it here.
+        text = cell.get("TXT")
+        if (cell.keys() - _COMMON - {"EID", "H", "W", "TXT"}
+                or not isinstance(text, str) or len(text) > 200_000
+                or any(k in cell and (type(cell[k]) not in (int, float) or cell[k] < 0)
+                       for k in ("H", "W"))):
+            raise ValueError(f"{field} 内联 ST 标记不明")
+        return {"field": field, "kind": "inline_st", "lines": text.count("\n") + bool(text),
+                "flow_out": field, "semantics": "unverified"}
     if not isinstance(typ, str) or typ not in _KEYS or cell.keys() - _COMMON - _KEYS[typ]:
         raise ValueError(f"{field} 存在未知图元或特殊标记")
     if typ == "HL":
@@ -132,7 +143,9 @@ def _layout(row):
     if any("pins" in node for node in nodes):
         assumptions.append("仅按已知签名将 PF 视为通流端，PRM 为数据端；不模拟状态、求值、解释 PL 或推断执行顺序")
     if any(n["kind"] == "user_block" for n in nodes):
-        assumptions.append("自定义块只核实外部 Enable/Status 通流端和成对 IO，不推断内部逻辑及 Status 值")
+        assumptions.append("自定义/用户功能块只核实外部通流端与引脚证据，不推断内部逻辑及输出值；候选式中的调用行为假设标注")
+    if any(n["kind"] == "inline_st" for n in nodes):
+        assumptions.append("内联 ST 只标注位置与行数，正文见原始段 data，不在此复述或推断其执行条件")
     if any(n["kind"] in ("set", "reset") for n in nodes):
         assumptions.append("将 S/RS 分别视为置位/复位标记，不推断保持值或写入优先级")
     return cells, lines, nodes, missing, assumptions
@@ -185,8 +198,6 @@ def _trace(cells, lines, nodes):
             raise ValueError(f"{field} 分支缺少输入或中间存在缺口")
         if before:
             used.add(at)
-        if kind == "user_block" and (x != right or not before):
-            raise ValueError("自定义块仅支持有直接上游的末列调用")
         node["inputs"] = [b["field"] for b in before]
         terms = [b["signal"] for b in before]
         if len(terms) > 1 and "TRUE" in terms:
@@ -205,6 +216,8 @@ def _trace(cells, lines, nodes):
             signal = term if condition == "TRUE" else f"({condition} AND {term})"
         elif kind == "wire":
             signal = condition
+        elif kind == "inline_st":
+            signal = "@" + field
         else:
             signal = "@" + node["flow_out"]
         if len(signal) > _MAX_EXPR:
@@ -243,12 +256,58 @@ def analyze_segment(row: dict) -> dict:
 
     network = {"status": "candidate", "assumptions": assumptions, "missing_coordinates": missing,
                "nodes": nodes, "edges": edges, "terminals": terminals}
-    coils = [n for n in nodes if n["kind"] == "coil"]
-    if len(coils) != 1 or any(n["kind"] not in ("contact", "wire", "coil") for n in nodes):
+    output = _candidate_expression(nodes, terminals)
+    if output is None or len(output) > _MAX_EXPR:
         return {"status": "unverified", "topology": "unverified", "expression": None,
-                "reason": "仅提供候选通流网络，不将调用、特殊线圈或多输出折算为单条 ST", "network": network}
-    output = f"{coils[0]['var']} := {coils[0]['condition']};"
-    if len(output) > _MAX_EXPR:
-        return unverified("候选表达式超出上限")
+                "reason": "仅提供候选通流网络，候选式超出上限或含无法标注的终端", "network": network}
     return {"status": "candidate", "topology": "unverified", "expression": output,
             "assumptions": assumptions, "missing_coordinates": missing, "edges": edges, "network": network}
+
+
+_SAFE_VALUE = re.compile(r"(?:[A-Za-z_]\w*(?:\[\d+\])?(?:\.[A-Za-z_]\w*(?:\[\d+\])?)*"
+                         r"|[A-Z]+#[-+\w.:]+|-?\d+(?:\.\d+)?|TRUE|FALSE)")
+
+
+def _pin_text(pin):
+    value = pin.get("value", "")
+    shown = value if value and _SAFE_VALUE.fullmatch(value) else f"@{pin['field']}"
+    return f"{pin['arg']}:={shown}" if pin["direction"] == "In" else f"{pin['arg']}=>{shown}"
+
+
+def _candidate_expression(nodes, terminals):
+    """Assumption-labelled candidate statements, never verified ST.
+
+    Plain single-coil rungs keep the exact ``Out := condition;`` form.
+    Call/inline/set/reset/multi-output rungs get one statement per terminal
+    plus a labelled call summary (pin conditions listed, semantics
+    unverified), so complex segments still yield a readable candidate.
+    """
+    coils = [n for n in nodes if n["kind"] == "coil"]
+    if len(coils) == 1 and all(n["kind"] in ("contact", "wire", "coil") for n in nodes):
+        return f"{coils[0]['var']} := {coils[0]['condition']};"
+    by_field = {n["field"]: n for n in nodes}
+    lines = []
+    for node in nodes:
+        if "pins" in node:
+            ins = [p for p in node["pins"] if p["direction"] == "In" and p["type"] == "PRM"]
+            outs = [p for p in node["pins"] if p["direction"] == "Out" and p["type"] == "PRM"]
+            flow_in = next(p["arg"] for p in node["pins"] if p["direction"] == "In")
+            flow_out = next(p["arg"] for p in node["pins"] if p["direction"] == "Out")
+            who = node.get("instance") or node["field"]
+            lines.append(
+                f"(* candidate call {node['name']} instance {who} at {node['field']}: "
+                f"flow {flow_in} <- {node['condition']}, flow {flow_out} -> @{node['flow_out']}; "
+                f"inputs {', '.join(map(_pin_text, ins)) or '-'}; "
+                f"outputs {', '.join(map(_pin_text, outs)) or '-'}; semantics unverified *)")
+        elif node["kind"] == "inline_st":
+            lines.append(f"(* candidate inline ST at {node['field']}: {node['lines']} lines, "
+                         f"upstream {node['condition']}; text in raw data, semantics unverified *)")
+    for field in terminals:
+        node = by_field[field]
+        if node["kind"] == "coil":
+            lines.append(f"{node['var']} := {node['condition']};")
+        elif node["kind"] in ("set", "reset"):
+            lines.append(f"(* {node['kind']} *) {node['var']} := {node['condition']};")
+        elif "pins" not in node and node["kind"] != "inline_st":
+            lines.append(f"(* terminal {node['kind']} at {field}: condition {node['condition']} *)")
+    return "\n".join(lines) or None

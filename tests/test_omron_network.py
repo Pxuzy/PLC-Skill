@@ -81,7 +81,7 @@ class NetworkTests(unittest.TestCase):
             self.assertCountEqual(nodes[field]["inputs"], ["CLs[1]", "CLs[3]"])
             self.assertTrue(nodes[field]["condition"])
         self.assertEqual(nodes["CLs[0]"]["condition"], nodes["CLs[4]"]["condition"])
-        self.assertIsNone(analyze_segment(row)["expression"])
+        self.assertIn("Y :=", analyze_segment(row)["expression"])
 
     def test_set_reset_are_not_ordinary_assignments(self):
         row = compact_branch()
@@ -93,7 +93,9 @@ class NetworkTests(unittest.TestCase):
             node = nodes[f"CLs[{i}]"]
             self.assertEqual(node["kind"], kind)
             self.assertEqual(node["inputs"], ["CLs[0]"])
-        self.assertIsNone(analyze_segment(row)["expression"])
+        expression = analyze_segment(row)["expression"]
+        self.assertIn("(* set *) Start := Ready;", expression)
+        self.assertIn("(* reset *) Stop := Ready;", expression)
 
     def test_flow_crossing_a_timer_must_depend_on_q_not_the_timer_input(self):
         row = chain()
@@ -114,7 +116,9 @@ class NetworkTests(unittest.TestCase):
         pins = {p["field"]: p for p in timer["pins"]}
         self.assertEqual(pins["CLs[2].In[1]"]["value"], "T#2s")
         self.assertEqual(pins["CLs[2].Out[1]"]["value"], "")
-        self.assertIsNone(analyze_segment(row)["expression"])
+        expression = analyze_segment(row)["expression"]
+        self.assertIn("candidate call TON instance Delay", expression)
+        self.assertIn("semantics unverified", expression)
 
     def test_explicit_xy_cannot_mask_index_conflicts(self):
         for make in (chain, compact_branch):
@@ -145,17 +149,20 @@ class NetworkTests(unittest.TestCase):
         self.assertEqual(nodes["CLs[1]"]["inputs"], ["CLs[0]"])
         self.assertEqual(nodes["CLs[1]"]["semantics"], "unverified")
         self.assertTrue(nodes["CLs[1]"]["pins"][1]["io"])
-        self.assertIsNone(analyze_segment(row)["expression"])
-        for changes in ({"UD": False}, {"Name": "Unknown"}, {"Name": r"\\lib\..\bad"},
-                        {"Out": [flow("Q"), *block["Out"][1:]]}, {"In": [flow("Enable")]},
+        self.assertIn("candidate call", analyze_segment(row)["expression"])
+        for changes in ({"UD": False}, {"Name": r"\\lib\..\bad"},
                         {"In": [flow("Enable"), None]}, {"Out": [*block["Out"], flow("Other")]}):
             self.inspect({"CLs": [contact, dict(block, **changes)]}, "unverified")
+        # Plain user-FB form: identifier name, arbitrary flow pins, no IO pair.
+        plain = dict(block, Name="FB_Unit", Ix=3, In=[flow("Run"), param("Speed", "SetSpeed", 1)],
+                     Out=[flow("Running"), param("Fault", "UnitFault", 2)])
+        self.inspect({"CLs": [contact, plain]})
         for changes in ({"Arg": "Result"}, {"IO": 1}, {"Type": "BOOL"}, {"Var": "Other"}, {"Ix": 1}):
             bad = deepcopy(row)
             bad["CLs"][1]["Out"][2].update(changes)
             self.inspect(bad, "unverified")
-        self.inspect({"CLs": [contact, block, {"__type": "ST", "Var": "Y", "X": 2, "Y": 0}]},
-                     "unverified")
+        # A coil downstream of the block flow output is now a candidate.
+        self.inspect({"CLs": [contact, block, {"__type": "ST", "Var": "Y", "X": 2, "Y": 0}]})
 
     def test_action_with_trailing_horizontal_wire_has_one_terminal(self):
         row = chain()

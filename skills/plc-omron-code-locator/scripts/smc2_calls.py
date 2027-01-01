@@ -61,15 +61,22 @@ def _pin(pin, field, direction, expected, flow, kind):
 
 
 def _user_block(cell, field):
-    """Opaque terminal block: only explicit PF Enable/Status and mirrored IO pairs."""
+    """Opaque user FB: explicit PF flow pins; semantics stay unverified.
+
+    Accepts both the namespace form (``\\Library\\Unit``, Enable/Status,
+    mirrored IO pairs) and the plain user-FB form observed in real projects
+    (identifier name, arbitrary first PF pin names, no IO pairs). Only the
+    external pin evidence is reported; internal logic is never inferred.
+    """
     name, instance = cell.get("Name"), cell.get("Var")
-    if (cell.keys() - _COMMON - {"Var", "UD"} or not _text(name, 256) or not name.startswith("\\\\")
-            or not all(s.isidentifier() for s in name[2:].split("\\"))
-            or not _text(instance) or not _INSTANCE.fullmatch(instance)
+    named = _text(name, 256) and (name.isidentifier() or (
+        name.startswith("\\\\") and all(s.isidentifier() for s in name[2:].split("\\"))))
+    if (cell.keys() - _COMMON - {"Var", "UD"} or not named
+            or (instance is not None and not (_text(instance) and _INSTANCE.fullmatch(instance)))
             or any(not _index(cell.get(k, 0)) for k in ("X", "Y", "Ix"))):
         raise ValueError("自定义块标记或实例不明")
     pins, sides = [], []
-    for side, first in (("In", "ENABLE"), ("Out", "STATUS")):
+    for side in ("In", "Out"):
         items = cell.get(side)
         if not isinstance(items, list) or not 1 <= len(items) <= 64:
             raise ValueError("自定义块引脚数无效")
@@ -78,18 +85,20 @@ def _user_block(cell, field):
             arg = item.get("Arg") if isinstance(item, dict) else None
             if not _text(arg) or not arg.isascii() or not arg.isidentifier() or arg.upper() in named:
                 raise ValueError("自定义块引脚名无效或重复")
-            pin = _pin(item, f"{field}.{side}[{i}]", side, arg.upper() if i else first, not i, "user_block")
+            pin = _pin(item, f"{field}.{side}[{i}]", side, arg.upper(), not i, "user_block")
             pins.append(pin)
             named[arg.upper()] = pin
         sides.append(named)
     left, right = sides
     pairs = {k for side in sides for k, p in side.items() if p.get("io")}
-    if (not pairs or pairs != left.keys() & right.keys()
+    if (pairs != {k for k in pairs if k in left and k in right}
+            or any(k in left and k in right and bool(left[k].get("io")) != bool(right[k].get("io"))
+                   for k in left.keys() & right.keys())
             or any(not left[k].get("io") or not right[k].get("io") or not left[k]["value"]
                    or (left[k]["value"], left[k]["data_type"]) != (right[k]["value"], right[k]["data_type"])
                    for k in pairs)):
         raise ValueError("自定义块双向引脚未配对或值、类型冲突")
-    return {"field": field, "kind": "user_block", "name": name, "instance": instance,
+    return {"field": field, "kind": "user_block", "name": name, "instance": instance or None,
             "flow_in": f"{field}.In[0]", "flow_out": f"{field}.Out[0]", "pins": pins,
             "semantics": "unverified"}
 

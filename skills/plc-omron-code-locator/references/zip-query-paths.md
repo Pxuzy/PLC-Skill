@@ -13,8 +13,8 @@ python -B -S -X utf8 scripts/smc2_query.py "demo.smc2" text "报警" --all
 python -B -S -X utf8 scripts/smc2_query.py "demo.smc2" find --type PouBody --scope "Main" --scope-type Program
 python -B -S -X utf8 scripts/smc2_query.py "demo.smc2" list --type Program
 python -B -S -X utf8 scripts/smc2_query.py "demo.smc2" ladder "Cycle" --scope "Main" --scope-type Program
-python -B -S -X utf8 scripts/smc2_query.py "demo.smc2" draw "Cycle" --segment 2
-python -B -S -X utf8 scripts/smc2_query.py "demo.smc2" ladder "Cycle" --segment 2 --logic --full
+python -B -S -X utf8 scripts/smc2_query.py "demo.smc2" draw "Cycle" --type Program --segment 2
+python -B -S -X utf8 scripts/smc2_query.py "demo.smc2" ladder "Cycle" --type Program --segment 2 --logic --full
 python -B -S -X utf8 scripts/smc2_query.py "demo.smc2" get "TaskA" --ext xml --field AssociatedProgramData
 python -B -S -X utf8 scripts/smc2_query.py "demo.smc2" dat "abcd1234" --field PdoEntry
 python -B -S -X utf8 scripts/smc2_query.py "demo.smc2" config "drive1.param" --field parameter
@@ -62,6 +62,8 @@ python -B -S -X utf8 scripts/smc2_query.py "demo.smc2" config "drive1.param" --f
 
 ### 梯形图
 
+被任务调度的梯形图程序通常另有同名 `NexAssociatedProgram` 镜像。`ladder`/`draw` 按名查且未给 `--type` 时默认限定 `Program`，无 `Program` 候选时回退全池并保持原有 `ambiguous`/`not_found` 语义；显式 `--type`、完整 ID 或完整路径不受影响，镜像本身不保证有独立梯形图载荷。同名 `Program` 之间仍为 `ambiguous`。
+
 `get`、`ladder` 和 `draw` 返回的每一段都用 `matches[].segment` 标记实际段序，`matches[].location` 给出段号和解码后的字符区间（从 0 起、左闭右开）。当 `data_truncated=false` 时，`data` 是解析后的完整原段对象，不增删同名字段。旧版调用方请将 `data.segment`、`data.location` 改读上述同级字段，`data.sketch`、`data.topology` 改读 `drawing.sketch`、`drawing.topology`。
 
 `draw` 的 `matches[].drawing.sketch` 只保留有 X/Y 的元素，横线写作 `---`，竖线写作 `|`。草图最多显示 8 列、16 行，每种数组最多检查前 80 个元素，省略项由草图末尾说明。`drawing.topology=unverified`，真实连接须结合原始图元和可靠参照核验。
@@ -83,7 +85,7 @@ python -B -S -X utf8 scripts/smc2_query.py "demo.smc2" config "drive1.param" --f
 只在有同版 Sysmac Studio 图纸、完整截图或独立基准时验证。用户允许导出后，把下例 JSON 路径换成仓库和工程之外的本地新文件。输出模板到标准输出，请将其另存为 UTF-8 的 `reference.json`。
 
 ```sh
-python -B -S -X utf8 scripts/smc2_query.py demo.smc2 ladder Cycle --logic --export actual.json
+python -B -S -X utf8 scripts/smc2_query.py demo.smc2 ladder Cycle --type Program --logic --export actual.json
 python -B -S -X utf8 scripts/verify_omron_ladder.py actual.json --template
 python -B -S -X utf8 scripts/verify_omron_ladder.py actual.json reference.json
 ```
@@ -96,8 +98,9 @@ python -B -S -X utf8 scripts/verify_omron_ladder.py actual.json reference.json
 
 已知对象和字段时直接查询。只有界面类别时查 [工程对象树](omron-smc2-structure.md) 缩小目标，字段归属或结构不明时查 [字段参考](smc2-format.md)。
 
-- `get 目标 --ext xml --field 字段名` 查询配置。根节点无直接载荷时再看子实体。大容器先 `find` 选定任务、轴或设备。字段选项对已读记录的序列化文本做子串筛选，仍需核对路径和实际键名。
-- 同 GUID 有多种载荷时，使用 `--ext xml`、`dat`、`model`、`element` 或 `communicationsetting` 指定。书签不参与代码匹配。数据类型与全局表通常看实体自身 ID。
+- `get 目标 --ext xml --field 字段名` 查询配置。配置容器（`TaskConfiguration`、`MotionSettingEntity` 等）直接 `get <ID>` 一步取：无直接载荷时技能自动展开关联实体（如同设备 `NexTask` 的周期/优先级字段）或子对象载荷，空配置回 `empty` 并列子对象，展开说明看 `coverage.auto_expanded`，下一步命令看 `next_steps`。字段选项对已读记录的序列化文本做子串筛选，仍需核对路径和实际键名。XML 载荷的 `evidence[].structured_text` 为字段大纲（标签/属性/文本值），可直接引用参数。
+- 同 GUID 有多种载荷时默认取主配置 XML，其余成员按 `next_steps` 现成命令取；也可显式用 `--ext xml`、`dat`、`model`、`element` 或 `communicationsetting` 指定。书签不参与代码匹配。数据类型与全局表通常看实体自身 ID。
+- 任意文本/XML 成员用 `raw 成员名或路径` 一步取原文：`data.structured_text` 为结构化大纲，`data.text` 为原文分页（字符偏移续查，`--export` 写完整 JSON）。BookmarkGroup、log、ValidationResults、CommunicationSetting、manifest、element、NexBuild* 等均可。内嵌编译产物包、`.stsdb4`、用户管理/凭据数据按设计不解析，`raw` 回 `unsupported` 并明示原因，不是漏查。
 - `dat 成员路径或文件名唯一前缀` 跳过 OEM。可读 XML 保留路径和属性。NRBF 默认返回结构；查值用 `dat module.dat --field StationAddress --full` 或 `get 对象ID --ext dat --field CycleUnit_`。NRBF 按类名或字段名做不区分大小写的子串筛选，不搜索值；附加 XML 匹配标签名或属性名。类名命中不展开整个对象，头部只作证据，不计作字段命中。
 - 核对 `object_id`、`field`、`location` 及引用值的 `value_location`。值被遮蔽看 `redacted`。查看 `evidence[].nrbf` 中的对象数、流末端、附加 XML 和未解析字节；仅识别签名是 `unsupported`，已读部分有缺口是 `partial`。详见 [二进制支持范围](smc2-format.md#nrbf内层-zip-和私有数据)。
 - 驱动侧文件用 `config 成员路径或文件名唯一前缀`，或用 `get 对象ID --ext param` 按 OEM 归属读取。支持 `param`、`drive`、`driveconn`、`motor`、`pvs`、`conn`、`autotune`、`serial`、`status`、`uslc`，扩展名不分大小写。仅输出可确认的 XML 配置，部分敏感值会遮蔽并报 `partial`。`dat` 只匹配 DAT，`config` 只匹配这十类；用错类别得到 `not_found` 不证明归档无此文件，可先查 `members`。
@@ -108,6 +111,15 @@ python -B -S -X utf8 scripts/verify_omron_ladder.py actual.json reference.json
 [欧姆龙规格](https://www.ia.omron.com/products/family/3077/specification.html) 与 [Sysmac Studio 操作手册 W504](https://edata.omron.com.au/eData/NJ/W504-E1-35.pdf) 分别说明工程文件保护与程序、函数、功能块的数据保护。两层可用不同密码。只让用户在本机官方软件中输入对应密码，不把密码发给模型、放入命令行或写到文件。
 
 - `EncryptedFile` 是 Sysmac 数据保护，不是 ZIP 加密。只报告受保护位置和缺口。用户有相应授权且允许导出时，在工作副本上通过 Sysmac Studio 的正式功能另存可读工程，保留原件。临时允许显示不保证另存后可读；库或受限对象可能仍不能导出。不能导出时只核实可读内容。
+
+| 保护层 | 形态 | 给密码本技能能否解 | 正确路径 |
+|---|---|---|---|
+| 工程文件密码 | 整个 `.smc2` 受保护 | 不能。Sysmac 私有格式，官方未公开算法，不接收密码 | 用户在 Sysmac Studio 输入密码后另存可读副本，再查副本 |
+| POU 数据保护 | 包内 `EncryptedFile`（`EncryptionLock`/`Body`/`Checksum`） | 不能。同上；库导入体多为厂商保护，用户通常无密码 | 同上；或只查接口与变量声明 |
+| 无源码库 | 不含还原信息 | 不能，源码不在包内 | 向库提供方索取带源码版本 |
+| 传统 ZIP 加密 | ZipCrypto 成员加密 | 能，仅本机交互终端 `--ask-zip-password` 隐藏输入 | 密码不进命令行、回执、日志；AES/强加密不支持 |
+
+不要采用未经官方证实的第三方解密算法声称：无真实受保护样本验证前，实现只会把不可靠的解密结果当源码交付。密码若未来确需支持，只能走本机交互隐藏输入（同 `--ask-zip-password`），绝不走命令行参数、环境变量明文落盘、回执或日志。
 - 有原件与可读副本时可用下面的单查命令。脚本校验两边选定的 OEM 成员名、对象顺序、标识、层级及程序体 ID 唯一性，只从副本取数据。`source.kind` 为 `authorized_copy`；`content_equivalence` 仍为 `unverified`。不把副本内容当成原件已解密。若原件索引不可读或另存改变了标识，配对失败，可直接把可读副本作为独立输入。
 
 ```sh
@@ -133,8 +145,8 @@ python -B -S -X utf8 scripts/smc2_query.py "demo.smc2" batch
 ```
 
 - 共用工程、已加载的 OEM 树和成员缓存，进程退出后释放。每项的 `results[i].coverage` 统计该项访问过的成员，包括缓存命中。整批的 `coverage.opened/read_bytes` 按成员去重，累计读取预算由整批共用。
-- 按顺序检查各项的 `status` 和证据。错误项可有独立的 `error`，后续项仍可用。整批 `complete` 允许个别项为 `not_found` 或 `empty`。
-- 每批 1 至 32 项，输入最多 1 MiB，禁止嵌套 `batch`。输出限 16 MiB，按完整请求保留结果。若 `coverage.next_request` 非 null，从该下标（从 0 起）单查或拆批，必要时减小每页条数。整批读取超限时将未完成项另起一批。
+- 按顺序检查各项的 `status` 和证据。错误项可有独立的 `error`，后续项仍可用。子查询参数校验失败时 `error` 指向具体选项；未知参数、缺值等解析错误只提示单独运行该子查询核对参数，不回显输入；只有真嵌套 `batch` 才报子查询不能为 `batch`。整批 `complete` 允许个别项为 `not_found` 或 `empty`。
+- 每批最多执行 32 项，输入最多 1 MiB，禁止嵌套 `batch`。超过 32 项时执行前 32 项，`coverage.next_request=32`、`status=partial`，把剩余项另起一批续传。输出限 500 KB，按完整请求保留结果；若 `coverage.next_request` 非 null，从该下标（从 0 起）续传剩余查询，必要时减小每页条数。
 
 ## 读懂检索覆盖
 
@@ -172,8 +184,8 @@ python -B -S -X utf8 scripts/smc2_query.py "demo.smc2" batch
 ## 取完整记录与本地导出
 
 - 只要位置和少量上下文时用默认页。需要完整查询记录时直接加 `--full`，在同一轮扫描中收集，不逐页重开工程。`--full` 和 `--export` 不与 `--limit`、`--chars` 同用，不会扩大对象范围。`--all` 扩大到当前 OEM，**不会**自动取消预览。
-- `--full` 每个查询的记录预算为 12 MiB，单条内容仍限 500000 字符，单行最多 1024 个命中位置。`evidence` 与 `skipped` 共用 1 MiB，查看 `evidence_truncated`、`skipped_truncated`。`xref` 的两个子结果分别计量。遇到 `output_limited=true`，用 `--offset` 从 `next_offset` 继续；值为 null 时不要原样重试，改按对象或成员拆分。核对各页 `returned` 之和、`total_matches`、截断与读取缺口，不能只看末页。
-- 只在用户要求 JSON 证据时将 `--full` 换成 `--export 新文件.json`。使用仓库和工程外的本地新文件，禁止覆盖、写入解包工程目录或由 `batch` 子查询写入。控制台返回状态、字节数、SHA-256 和覆盖摘要，未取齐的结果也可能保存成功。文件内保留原始命中、缺口及证据，可能含私有源码、变量和设备信息，不能当成脱敏文件分享或提交。
+- stdout 回执总预算 500 KB（含 `--full` 与大页查询），单条内容仍限 500000 字符，单行最多 1024 个命中位置；`--export`/`--export-st` 写文件时记录预算为 12 MiB、`evidence` 与 `skipped` 共用 1 MiB。stdout 下明细预算更小，查看 `evidence_truncated`、`skipped_truncated`。`xref` 的两个子结果分别计量。遇到 `output_limited=true`，用 `--offset` 从 `next_offset` 继续；值为 null 时不要原样重试，改按对象或成员拆分。核对各页 `returned` 之和、`total_matches`、截断与读取缺口，不能只看末页。
+- 只在用户要求 JSON 证据时将 `--full` 换成 `--export 新文件.json`。使用仓库和工程外的本地新文件，禁止覆盖、写入解包工程目录或由 `batch` 子查询写入；与 `--export-st` 一样，目标在 Git 仓库内时拒绝（`code=export_refused`，回执说明原因与建议目录）。控制台返回状态、字节数、SHA-256、覆盖摘要和 `landing` 落点标志（父目录是否经符号链接解析，不回显本机路径），未取齐的结果也可能保存成功。文件内保留原始命中、缺口及证据，可能含私有源码、变量和设备信息，不能当成脱敏文件分享或提交。
 
 ### 导出单个 ST 功能块
 
@@ -188,12 +200,18 @@ python -B -S -X utf8 scripts/smc2_query.py "demo.smc2" batch
 |---|---|
 | `format=st` | 交付重建的 ST，分组计数看 `groups`。即使指定了备用路径也不创建 ZIP。 |
 | `format=source_zip` | 仅当来源完整、启用 `--fallback-raw` 且声明转换受限时交付原文包。`reason` 为 `unsupported_attribute`、`unsupported_type` 或 `unsupported_address`。严格模式下同一原因以错误 `code` 返回，不写文件。 |
-| 退出码 2 | 不交付，按错误或 `code` 核对。歧义、加密、截断、声明重名、分组不明、来源校验或发布失败均不能改用备用路径绕过。 |
+| `code=encrypted` | 正文受库保护，`.st` 与原文包都不生成是预期结果。变量声明可另用 `get 目标 --type FunctionBlock --part variables` 单查，不要重试绕过。 |
+| 退出码 2 | 不交付，按错误或 `code` 核对。歧义、加密、截断、声明重名、分组不明、来源校验或发布失败均不能改用备用路径绕过。失败文案按 `code` 区分原因。 |
+
+全量结构化导出用 `export-all 新目录`（可选 `--oem`）：一条命令把全部可取数据分文件导出到仓库和工程外的新目录，先读 `manifest.json` 的 `categories`/`gaps`/`member_index` 再按需读文件。`pou/` 每文件一个程序/函数/功能块（声明、正文、梯形图 logic），`config/` 按实体类型分文件（任务/设备/IO/EtherCAT/事件表/数据类型/库引用），`members/` 为文本/XML/DAT 成员大纲加原文，`entities.json` 为全部实体清单；单文件超限自动分片，入口文件为索引。每个成员在 `member_index` 恰好一条处置记录，加密/遮蔽/不解析/超限在 `gaps` 逐条说明。目标目录已存在或在 Git 仓库（含裸仓库）内时拒绝且不生成；`batch` 子查询不能调用。导出含源码与配置，不入库。
+
+批量导出多个 FB 没有批处理入口：`batch` 子查询禁止写文件，用外部循环逐个调用单 FB 导出命令，每目标使用新文件名，按每条回执的 `exported`、`verified`、`format`、`code` 汇总。受保护 FB 以 `code=encrypted` 拒绝且不生成 `.st` 或原文包，计入汇总即可。
 
 原文包不是可编译的 FB。`variables.slwd` 是校验过大小和 SHA-256 的原始成员字节，包含原有表头、分组、编码和行尾；`body.st` 是解码后正文的 UTF-8 字节，不加包装或换行；`manifest.json` 记录工程内 OEM、对象身份、原因、成员位置及校验值。`files` 里的 `sha256` 对应包内文件，正文的 `member_sha256` 对应源 XML。
 
 ## 读结果与续查
 
+- 顶层 `partial_reasons` 摘要说明未取齐的原因：`pagination`、`truncated_records` 及其他截断、预算类取值只表示分页、显示或预算限制，按 `next_offset` 续查或加 `--full`，不要报告为工程缺口；`encrypted`、`missing_member` 等与 `coverage.skipped[].code` 对应的取值才是真实缺口。`status` 枚举不变，`complete` 时为空数组。
 - 顶层 `identity` 标识已解析的目标或范围，`location` 记录索引或目标成员。`find` 和对象歧义候选的 `matches[].identity` 给出 `id/name/DN/type/subtype/path`，也保留原有同名顶层字段。载荷记录用 `identity`、`member`、`location`、`format`、`data` 描述来源与内容。文件候选只给成员名及可用的大小。
 - `evidence` 给出成员摘要、实际格式、字节数、SHA-256、记录数或 OEM 类型统计。`coverage` 列读取文件数、总字节数、索引字节数、范围内命中总数和未读原因。`opened_paths` 最多列 40 项，普通模式的证据与缺口也各最多 40 项。汇总计数与单页条数分开，仅覆盖实际读取的范围。
 - 默认每页 40 条，`--limit` 范围 1 至 500。`coverage.has_more` 为真时按 `coverage.next_offset` 续传 `--offset`，值为 null 时停止翻页。非首页仍可能标 `partial`。合并各页后核对总数和缺口，`both` 按 `matches[].identity.type` 区分声明和正文。分页只减少返回量，不保证减少扫描量。
@@ -201,5 +219,5 @@ python -B -S -X utf8 scripts/smc2_query.py "demo.smc2" batch
 - `text` 的首个未完整显示的命中另带 `data.excerpt`。其中 `text` 最多 160 个原文字符，`start_column` 和 `hit_column` 分别是摘录和命中在原行的起始列，均从 1 算起。`term_truncated=true` 时关键词本身也未显示完整。
 - 梯形图整段用 `matches[].data_truncated` 判断截断，不能用原段中可能存在的 `truncated` 键。其他记录看 `data.truncated`。截断时按 `data.recommended_chars` 调大 `--chars`（默认 3000，上限 500000）。例如用 `get "<程序体ID>" --part body --chars 44164` 补取，核对原成员及记录位置。建议值为 null 时须按成员和位置另行复核。预览不能当成全文。
 - 单行最多列 1024 个命中位置。`data.occurrences_truncated` 为真时按原行核对其余位置，调大 `--chars` 只会补齐行文本。还要独立检查 `coverage.skipped` 中的读取或解析缺口。
-- 脚本在同一进程缓存已读成员。分页重启进程会重读索引。目录最多 5000 项，ZIP 和声明展开总量各限 512 MiB，单项声明限 256 MiB，单次读取限 32 MiB，OEM 限 8 MiB，累计缓存限 128 MiB。仅支持 Stored 和 Deflate。遇到损坏、危险路径、重名路径、链接或预算不足，停止相应读取并保留错误证据。
-- 退出码 0 对应 `complete`、`not_found` 或已确认的 `empty`。退出码 2 可能带有可用的部分结果，需读取 JSON 的 `status` 和 `coverage`。参数错误查看标准错误。只复述真实执行的结果。
+- 脚本在同一进程缓存已读成员（缓存上限 128 MiB，超限淘汰旧成员而非拒绝后续读取）。分页重启进程会重读索引。目录最多 50000 项且成员名总长限 16M 字符，ZIP 和声明展开总量各限 512 MiB，单项声明限 256 MiB，单成员全量读取限 64 MiB，OEM 限 32 MiB；超过全量上限的文本成员用 `raw` 流式分片取原文（无结构化大纲，敏感键值行遮蔽，偏移按遮蔽后文本计）。仍超限的回执给出拆分工程或提供子集目录的指引。仅支持 Stored 和 Deflate。遇到损坏、危险路径、重名路径、链接或预算不足，停止相应读取并保留错误证据。
+- 退出码 0 对应 `complete`、`not_found` 或已确认的 `empty`。退出码 2 可能带有可用的部分结果，需读取 JSON 的 `status` 和 `coverage`。参数错误也是 stdout 的 JSON 回执（`status=error`，原因在 `error`，不回显输入值）。名字记不准的 `not_found` 回执带 `suggestions` 近似候选。只复述真实执行的结果。
