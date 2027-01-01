@@ -1,5 +1,6 @@
 # 本地工作数据：不进版本库
 .ai/
+.codegraph/
 _preview/
 _backup/
 work/
@@ -26,6 +27,7 @@ desktop.ini
 .env
 .env.*
 *.zip
+*.smc2
 *.7z
 *.rar
 *.tar
